@@ -110,6 +110,23 @@ if (node) {
 
 A loaded node holds, as values, what a `tree.node(id)` handle's methods would read, with ids in place of handles. Unlike a handle it does not change afterwards: `headSeq` is the head of the state the read saw, as `changedSince` reports it. Nodes are keyed by the ids as given.
 
+### Querying projected payloads
+
+Call `client.installPayloadSchema` before writing or syncing a fresh database and on each reopen. The client accepts trusted application SQL in direct and worker runtimes.
+
+```ts
+await client.installPayloadSchema({
+  id: 'notes',
+  version: 1,
+  setupSql: 'ALTER TABLE tree_nodes ADD COLUMN title TEXT',
+  projectionSql: "UPDATE tree_nodes SET title = json_extract(CAST(?2 AS TEXT), '$.title') WHERE node = ?1",
+});
+```
+
+TreeCRDT runs setup once and verifies the schema ID and version on reopen. It prepares the projection on the current connection. The first parameter is the 16-byte node ID. The second is the winning payload bytes or SQL NULL for a clear. Projection, raw payload, and operation-log changes share the materialization transaction. The raw bytes remain available through the tree API.
+
+For indexed occurrence queries, `rooted = 1 AND tombstone = 0` selects nodes reachable through live ancestors. To include any pending replay before a direct SQL read, first await `client.runner.run('SELECT treecrdt_ensure_materialized()')`.
+
 ### Keeping derived data in step
 
 `onMaterializedDurable(name, listener)` is `onMaterialized` that remembers how far the listener got. Use it for anything derived from the tree that has to survive restarts, such as an index table:
