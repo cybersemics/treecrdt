@@ -211,6 +211,7 @@ export async function createClientFromBackend(runtime: RuntimeConnection): Promi
     storage,
     docId,
     runner,
+    installPayloadSchema: (schema) => guard(() => session.installPayloadSchema(schema)),
     ops: {
       append: async (op, writeOpts?: WriteOptions) => {
         const outcome = await guard(() => session.operations.append(op));

@@ -11,7 +11,7 @@ import * as Comlink from 'comlink';
 import type { OpfsVfsKind } from './opfs.js';
 import { clearOpfsStorage } from './opfs.js';
 import type { OpenTreecrdtDbOptions, OpenTreecrdtDbResult } from './open-core.js';
-import type { Database, StorageMode } from './types.js';
+import type { Database, PayloadSchema, StorageMode } from './types.js';
 
 export type SessionOpenFn = (opts: OpenTreecrdtDbOptions) => Promise<OpenTreecrdtDbResult>;
 
@@ -60,6 +60,7 @@ export interface TreecrdtSessionTree {
  * Same surface for every runtime; lifecycle lives on TreecrdtConnection.
  */
 export interface TreecrdtSession {
+  installPayloadSchema: (schema: PayloadSchema) => Promise<void>;
   sqlExec: (sql: string) => Promise<void>;
   sqlRun: (sql: string, params?: SqlParam[]) => Promise<void>;
   sqlGetText: (sql: string, params?: SqlParam[]) => Promise<string | null>;
@@ -196,6 +197,39 @@ const createTreecrdtSession = (openDb: SessionOpenFn): TreecrdtSessionOwner => {
   };
 
   const session: TreecrdtSession = {
+    installPayloadSchema: ({ id, version, setupSql, projectionSql }) =>
+      run(async () => {
+        const db = ensureDb();
+        if (!id || !Number.isSafeInteger(version) || version < 1 || projectionSql.includes('\0')) {
+          throw new Error('Invalid payload schema');
+        }
+        await db.exec('BEGIN IMMEDIATE');
+        try {
+          const installed = await db.getText(
+            'SELECT json_array(schema_id, version) FROM tree_app_schema WHERE singleton = 1',
+          );
+          if (installed === null) {
+            await db.exec(setupSql);
+            await db.run('INSERT INTO tree_app_schema VALUES (1, ?1, ?2)', [id, version]);
+          } else {
+            const [installedId, installedVersion] = JSON.parse(installed);
+            if (installedId !== id || installedVersion !== version) {
+              throw new Error(
+                `Database uses payload schema ${installedId} version ${installedVersion}`,
+              );
+            }
+          }
+          // Compile against the installed columns before accepting the configuration.
+          await db.finalize(await db.prepare(projectionSql, { singleStatementParameters: 2 }));
+          await db.run('INSERT OR REPLACE INTO temp.tree_payload_projection VALUES (1, ?1)', [
+            projectionSql,
+          ]);
+          await db.exec('COMMIT');
+        } catch (error) {
+          await db.exec('ROLLBACK');
+          throw error;
+        }
+      }),
     sqlExec: (sql) =>
       run(async () => {
         await ensureDb().exec(sql);

@@ -1,6 +1,6 @@
 use super::*;
 
-use std::{cell::Cell, ffi::CStr};
+use std::{borrow::Cow, cell::Cell, ffi::CStr};
 
 /// Lazily prepares a SQLite statement and finalizes it with its owning operation-scoped store.
 ///
@@ -8,15 +8,15 @@ use std::{cell::Cell, ffi::CStr};
 /// leave the SQLite connection busy when its owner tries to close it.
 pub(super) struct LazyStatement {
     db: *mut sqlite3,
-    sql: &'static CStr,
+    sql: Cow<'static, CStr>,
     stmt: Cell<*mut sqlite3_stmt>,
 }
 
 impl LazyStatement {
-    pub(super) fn new(db: *mut sqlite3, sql: &'static CStr) -> Self {
+    pub(super) fn new(db: *mut sqlite3, sql: impl Into<Cow<'static, CStr>>) -> Self {
         Self {
             db,
-            sql,
+            sql: sql.into(),
             stmt: Cell::new(null_mut()),
         }
     }

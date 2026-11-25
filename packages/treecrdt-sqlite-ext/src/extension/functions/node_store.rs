@@ -62,7 +62,7 @@ impl SqliteNodeStore {
             db,
             ensure_node: LazyStatement::new(
                 db,
-                c"INSERT OR IGNORE INTO tree_nodes(node,parent,order_key,tombstone) VALUES (?1,NULL,NULL,0)",
+                c"INSERT OR IGNORE INTO tree_nodes(node,parent,order_key,tombstone,rooted) VALUES (?1,NULL,NULL,0,?1=zeroblob(16))",
             ),
             exists: LazyStatement::new(
                 db,
@@ -433,6 +433,16 @@ impl treecrdt_core::NodeStore for SqliteNodeStore {
         }
 
         Ok(())
+    }
+
+    fn reparent(
+        &mut self,
+        node: NodeId,
+        parent: NodeId,
+        order_key: Vec<u8>,
+    ) -> treecrdt_core::Result<()> {
+        // The parent index follows the row update, so no separate detach is needed.
+        self.attach(node, parent, order_key)
     }
 
     fn tombstone(&self, node: NodeId) -> treecrdt_core::Result<bool> {

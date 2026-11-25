@@ -100,6 +100,11 @@ pub trait NodeStore {
 
     fn detach(&mut self, node: NodeId) -> Result<()>;
     fn attach(&mut self, node: NodeId, parent: NodeId, order_key: Vec<u8>) -> Result<()>;
+    /// Replace an existing placement. Row-backed stores can do this in one update.
+    fn reparent(&mut self, node: NodeId, parent: NodeId, order_key: Vec<u8>) -> Result<()> {
+        self.detach(node)?;
+        self.attach(node, parent, order_key)
+    }
 
     /// Cached tombstone flag for fast queries (derived from `deleted_at` and subtree awareness).
     ///

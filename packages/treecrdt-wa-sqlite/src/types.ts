@@ -11,7 +11,7 @@ import type { SqliteRunner } from '@treecrdt/interface/sqlite';
  * Pass directly to createTreecrdtSqliteAdapter — no runner wrapper.
  */
 export type Database = {
-  prepare(sql: string): Promise<number> | number;
+  prepare(sql: string, options?: { singleStatementParameters: number }): Promise<number> | number;
   bind(stmt: number, index: number, value: unknown): Promise<void> | void;
   step(stmt: number): Promise<number> | number;
   column_text(stmt: number, index: number): Promise<string> | string;
@@ -23,12 +23,22 @@ export type StorageMode = 'memory' | 'opfs';
 export type ClientMode = 'direct' | 'worker';
 export type RuntimeMode = 'direct' | 'dedicated-worker' | 'shared-worker';
 
+/** Trusted application SQL installed before the first materialized write. */
+export type PayloadSchema = {
+  id: string;
+  version: number;
+  setupSql: string;
+  /** A single UPDATE binding ?1 to the node bytes and ?2 to the winning payload or NULL. */
+  projectionSql: string;
+};
+
 export type TreecrdtClient = TreecrdtEngine &
   Required<Pick<TreecrdtEngine, 'onMaterializedDurable'>> & {
     mode: ClientMode;
     runtime: RuntimeMode;
     storage: StorageMode;
     runner: SqliteRunner;
+    installPayloadSchema: (schema: PayloadSchema) => Promise<void>;
     tree: Required<Pick<TreecrdtEngineTree, 'changedSince' | 'read'>>;
     drop: () => Promise<void>;
   };

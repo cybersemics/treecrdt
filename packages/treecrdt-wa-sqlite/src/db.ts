@@ -15,14 +15,29 @@ function normalizeBindValue(value: unknown): unknown {
 
 /** Builds a Database handle over an open wa-sqlite connection. */
 export function createDatabase(sqlite3: any, handle: number): Database {
-  const prepare = async (sql: string) => {
+  const prepare: Database['prepare'] = async (sql, options) => {
     const iter = sqlite3.statements(handle, sql, { unscoped: true });
-    const { value } = await iter.next();
-    if (iter.return) await iter.return();
-    if (!value) {
-      throw new Error(`Failed to prepare statement: ${sql}`);
+    let stmt;
+    try {
+      stmt = (await iter.next()).value;
+      if (!stmt) throw new Error(`Failed to prepare statement: ${sql}`);
+      if (options) {
+        if (sqlite3.bind_parameter_count(stmt) !== options.singleStatementParameters) {
+          throw new Error(`Expected ${options.singleStatementParameters} SQL parameters`);
+        }
+        const tail = await iter.next();
+        if (!tail.done) {
+          await sqlite3.finalize(tail.value);
+          throw new Error('Expected one SQL statement');
+        }
+      }
+      return stmt;
+    } catch (error) {
+      if (stmt) await sqlite3.finalize(stmt);
+      throw error;
+    } finally {
+      if (iter.return) await iter.return();
     }
-    return value;
   };
 
   const bind = async (stmt: number, index: number, value: unknown) =>
