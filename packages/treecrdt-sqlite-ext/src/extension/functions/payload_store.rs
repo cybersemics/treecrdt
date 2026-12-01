@@ -11,6 +11,7 @@ fn sqlite_rc_error(rc: c_int, context: &str) -> treecrdt_core::Error {
 
 pub(super) struct SqlitePayloadStore {
     db: *mut sqlite3,
+    projection: Option<LazyStatement>,
     select: LazyStatement,
     upsert: LazyStatement,
     delete: LazyStatement,
@@ -18,8 +19,29 @@ pub(super) struct SqlitePayloadStore {
 
 impl SqlitePayloadStore {
     pub(super) fn prepare(db: *mut sqlite3) -> treecrdt_core::Result<Self> {
+        let config = LazyStatement::new(db, c"SELECT p.statement FROM tree_app_schema s LEFT JOIN temp.tree_payload_projection p USING(singleton)");
+        let stmt = config.get()?;
+        let projection = unsafe {
+            match sqlite_step(stmt) {
+                rc if rc == SQLITE_DONE as c_int => None,
+                rc if rc == SQLITE_ROW as c_int => {
+                    let ptr = sqlite_column_text(stmt, 0);
+                    if ptr.is_null() {
+                        return Err(treecrdt_core::Error::Storage(
+                            "application schema must be installed on this connection".into(),
+                        ));
+                    }
+                    Some(LazyStatement::new(
+                        db,
+                        std::ffi::CStr::from_ptr(ptr).to_owned(),
+                    ))
+                }
+                rc => return Err(sqlite_rc_error(rc, "read payload projection")),
+            }
+        };
         Ok(Self {
             db,
+            projection,
             select: LazyStatement::new(
                 db,
                 c"SELECT payload, last_lamport, last_replica, last_counter FROM tree_payload WHERE node = ?1 LIMIT 1",
@@ -30,6 +52,33 @@ impl SqlitePayloadStore {
             ),
             delete: LazyStatement::new(db, c"DELETE FROM tree_payload WHERE node = ?1"),
         })
+    }
+
+    fn project(&self, node: &[u8; 16], payload: Option<&[u8]>) -> treecrdt_core::Result<()> {
+        let Some(projection) = &self.projection else {
+            return Ok(());
+        };
+        let stmt = projection.get()?;
+        unsafe {
+            let mut rc = sqlite_bind_blob(stmt, 1, node.as_ptr().cast(), 16, None);
+            if rc == SQLITE_OK as c_int {
+                rc = match payload {
+                    Some(bytes) => {
+                        sqlite_bind_blob(stmt, 2, bytes.as_ptr().cast(), bytes.len() as c_int, None)
+                    }
+                    None => sqlite_bind_null(stmt, 2),
+                };
+            }
+            if rc == SQLITE_OK as c_int {
+                rc = sqlite_step(stmt);
+            }
+            sqlite_reset(stmt);
+            sqlite_clear_bindings(stmt);
+            if rc != SQLITE_DONE as c_int {
+                return Err(sqlite_rc_error(rc, "project winning payload"));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -198,7 +247,7 @@ impl treecrdt_core::PayloadStore for SqlitePayloadStore {
         if step_rc != SQLITE_DONE as c_int {
             return Err(sqlite_rc_error(step_rc, "upsert payload step failed"));
         }
-        Ok(())
+        self.project(&node_bytes, payload.as_deref())
     }
 }
 
@@ -226,6 +275,6 @@ impl treecrdt_core::ExactPayloadStore for SqlitePayloadStore {
                 return Err(sqlite_rc_error(step_rc, "delete payload step failed"));
             }
         }
-        Ok(())
+        self.project(&node_bytes, None)
     }
 }
