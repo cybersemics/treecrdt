@@ -915,8 +915,8 @@ where
         let writer = rebuilt.crdt.payload_last_writer(*node)?;
         let payload = rebuilt.crdt.payload(*node)?;
         let payload_changed = payloads.last_writer(*node)? != writer;
-        let before = previous_parent.filter(|p| *p != NodeId::TRASH);
-        let after = final_parent.filter(|p| *p != NodeId::TRASH);
+        let before = previous_parent;
+        let after = final_parent;
 
         // Replay starts at a historical prefix. Only the difference from the previously
         // published state can tell us whether this node lost its place or changed visibility.
