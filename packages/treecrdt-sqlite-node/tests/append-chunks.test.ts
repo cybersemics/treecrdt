@@ -65,6 +65,38 @@ async function checkInterleaving(
 test('appendMany delivers chunks around an intervening append', () =>
   checkInterleaving((client) => client.ops.append(payload(4, a), { writeId: 'other' })));
 
+test('a local event cannot overtake the preceding committed remote chunk', () =>
+  checkInterleaving((client) =>
+    client.local.payload(replica, a, Uint8Array.of(4), { writeId: 'other' }),
+  ));
+
+test('queued statements keep the bytes supplied when they were submitted', async () => {
+  const { client, events } = await open();
+  try {
+    const identity = replica.slice();
+    const bytes = Uint8Array.of(1);
+    const insert = client.local.insert(identity, root, a, { type: 'last' }, bytes);
+    bytes[0] = 2;
+    const local = client.local.payload(identity, a, bytes);
+    bytes[0] = 3;
+    const remote = client.ops.append({
+      meta: { id: { replica: identity, counter: 3 }, lamport: 3 },
+      kind: { type: 'payload', node: a, payload: bytes },
+    });
+    bytes[0] = 4;
+    identity.fill(2);
+    const [, written] = await Promise.all([insert, local, remote]);
+    expect(written.meta.id.replica).toEqual(replica);
+    expect(events.map((event) => event.changes[0])).toMatchObject([
+      { payload: Uint8Array.of(1) },
+      { payload: Uint8Array.of(2) },
+      { payload: Uint8Array.of(3) },
+    ]);
+  } finally {
+    await client.close();
+  }
+});
+
 test.each(['SQLITE_ERROR', 'SQLITE_TOOBIG', 18])(
   'appendMany propagates %s without retrying',
   async (code) => {

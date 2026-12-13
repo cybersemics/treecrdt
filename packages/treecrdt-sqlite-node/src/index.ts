@@ -173,7 +173,7 @@ export function createTreecrdtClient(
     const existing = localWriters.get(key);
     if (existing) return existing;
     const next = createTreecrdtSqliteWriter(runner, {
-      replica,
+      replica: Uint8Array.from(replica),
       onMaterialized: materialized.emitEvent,
     });
     localWriters.set(key, next);
@@ -236,11 +236,42 @@ export function createTreecrdtClient(
     writeOpts?: LocalWriteOptions,
   ) => localWriterFor(replica).payload(node, payload, writeOpts);
 
+  // Local writes emit inside the adapter. Remote writes emit after it resolves.
+  // Order one statement at a time so a local event cannot overtake a committed chunk.
+  let pending: Promise<void> | undefined;
+  const runWrite = <A, T>(args: A, write: (args: A) => T | Promise<T>): Promise<T> => {
+    // An idle client consumes its arguments synchronously. A queued write must
+    // retain its own copy because the caller may immediately reuse the buffer.
+    const input = pending ? structuredClone(args) : args;
+    const result = pending ? pending.then(() => write(input)) : Promise.resolve(write(input));
+    const release = () => {
+      if (pending === settled) pending = undefined;
+    };
+    const settled = result.then(release, release);
+    pending = settled;
+    return result;
+  };
+  const orderedLocal =
+    <A extends unknown[]>(write: (...args: A) => Promise<Operation>) =>
+    (...args: A) => {
+      // The last argument can be LocalWriteOptions. An authorizer can call back
+      // into the client, so never hold the queue while waiting on it.
+      const options = args[args.length - 1];
+      if (
+        options &&
+        typeof options === 'object' &&
+        'authSession' in options &&
+        options.authSession
+      ) {
+        return write(...args);
+      }
+      return runWrite(args, (input) => write(...input));
+    };
   const local = createTreecrdtEngineLocal({
-    insert: localInsertImpl,
-    move: localMoveImpl,
-    delete: localDeleteImpl,
-    payload: localPayloadImpl,
+    insert: orderedLocal(localInsertImpl),
+    move: orderedLocal(localMoveImpl),
+    delete: orderedLocal(localDeleteImpl),
+    payload: orderedLocal(localPayloadImpl),
   });
 
   return ready.then(() => ({
@@ -249,13 +280,16 @@ export function createTreecrdtClient(
     docId,
     ops: {
       append: async (op, writeOpts?: WriteOptions) => {
-        const outcome = await adapter.appendOp(op, nodeIdToBytes16, encodeReplica);
+        const outcome = await runWrite(op, (value) =>
+          adapter.appendOp(value, nodeIdToBytes16, encodeReplica),
+        );
         materialized.emitOutcome(outcome, writeOpts?.writeId);
       },
       appendMany: (ops, writeOpts?: WriteOptions) =>
         appendSqliteChunks(
           ops,
-          (chunk) => adapter.appendOps!(chunk, nodeIdToBytes16, encodeReplica),
+          (chunk) =>
+            runWrite(chunk, (values) => adapter.appendOps!(values, nodeIdToBytes16, encodeReplica)),
           (outcome) => materialized.emitOutcome(outcome, writeOpts?.writeId),
           maxBulkOps,
         ),
