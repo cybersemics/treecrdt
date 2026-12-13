@@ -168,6 +168,10 @@ export function treecrdtEngineConformanceScenarios(): TreecrdtEngineConformanceS
       run: scenarioMaterializationEventStructuralBatch,
     },
     {
+      name: 'materialization events: a listener follows lost and restored placement',
+      run: scenarioMaterializationEventsReproduceTree,
+    },
+    {
       name: 'materialization events: payload coalescing',
       run: scenarioMaterializationEventPayloadCoalescing,
     },
@@ -840,6 +844,87 @@ async function scenarioMaterializationEventStructuralBatch(
     [root, parent, child],
     'appendMany structural should include root+parent+child',
   );
+}
+
+async function scenarioMaterializationEventsReproduceTree(
+  ctx: TreecrdtEngineConformanceContext,
+): Promise<void> {
+  const { engine } = ctx;
+  const root = nodeIdFromInt(0);
+  const x = nodeIdFromInt(1);
+  const y = nodeIdFromInt(2);
+  const replica = replicaFromLabel('author');
+  const local = replicaFromLabel('local');
+  const encoder = new TextEncoder();
+  const at = (counter: number) => ({ replica, counter, lamport: counter });
+  const orderKey = orderKeyFromPosition(0);
+  const move = (counter: number, node: string, newParent: string) =>
+    makeMoveOp({ ...at(counter), node, newParent, orderKey });
+
+  // An empty listener keeps only placed, visible nodes. The tree is read solely for assertions.
+  const view = new Map<string, { parent: string; payload: Uint8Array | null }>();
+  let head = 0;
+  const check = async (label: string, write: () => Promise<unknown>) => {
+    const events = await captureMaterializationEvents(engine, async () => void (await write()));
+    for (const event of events) {
+      assert(event.headSeq > head, `${label}: event heads must increase`);
+      head = event.headSeq;
+      for (const change of event.changes) {
+        const row = view.get(change.node);
+        if (change.kind === 'delete') view.delete(change.node);
+        else if (change.kind === 'insert' || change.kind === 'restore') {
+          if (change.parentAfter === null) view.delete(change.node);
+          else view.set(change.node, { parent: change.parentAfter, payload: change.payload });
+        } else if (change.kind === 'move') {
+          view.set(change.node, { parent: change.parentAfter, payload: row?.payload ?? null });
+        } else if (row) row.payload = change.payload;
+      }
+    }
+    const visible = (await engine.tree.dump()).filter(
+      (row) => row.parent !== null && !row.tombstone,
+    );
+    assertArrayEqual(
+      [...view.keys()].sort(),
+      visible.map((row) => row.node).sort(),
+      `${label}: placed nodes`,
+    );
+    for (const { node, parent } of visible) {
+      const row = view.get(node)!;
+      assertEqual(row.parent, parent, `${label}: parent of ${node}`);
+      assertBytesEqual(
+        row.payload,
+        await engine.tree.node(node).payload(),
+        `${label}: payload of ${node}`,
+      );
+    }
+  };
+
+  // At 5 X is placed under Y. The late move at 4 makes that edge a cycle, leaving X unplaced.
+  const knownState = await versionVectorBytes(replica, 1);
+  await check('first placement', () =>
+    engine.ops.appendMany([
+      makePayloadOp({ ...at(1), node: x, payload: encoder.encode('old') }),
+      makeDeleteOp({ ...at(2), node: x, knownState }),
+      makeInsertOp({ ...at(3), parent: root, node: y, orderKey }),
+      move(5, x, y),
+    ]),
+  );
+  const before = head;
+  await check('lost placement', () => engine.ops.append(move(4, y, x)));
+  if (engine.tree.changedSince) {
+    const { nodes } = await readAllChangedSince(engine, before);
+    assertArrayEqual(nodes.map((n) => n.node).sort(), [x, y], 'both edges changed during replay');
+  }
+  await check('placed again', () => engine.ops.append(move(6, x, root)));
+
+  const first = { type: 'first' } as const;
+  await check('reinsert with bytes', () =>
+    engine.local.insert(local, root, y, first, encoder.encode('new')),
+  );
+  await check('reinsert retaining bytes', () => engine.local.insert(local, x, y, first, null));
+  await check('delete', () => engine.local.delete(local, y));
+  await check('restore retaining bytes', () => engine.local.insert(local, root, y, first, null));
+  await check('clear', () => engine.local.payload(local, y, null));
 }
 
 async function scenarioMaterializationEventPayloadCoalescing(
