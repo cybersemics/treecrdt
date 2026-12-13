@@ -165,8 +165,12 @@ export type MaterializationCursorStore = {
 function changeFromState(node: TreecrdtChangedNode): Change {
   if (node.tombstone) return { kind: 'delete', node: node.node, parentBefore: null };
   const payload = node.payload ?? null;
-  // Only a root has no parent, and a root is never inserted.
-  if (node.parent === null) return { kind: 'payload', node: node.node, payload };
+  // A replay can remove the last accepted placement without setting a tombstone.
+  if (node.parent === null) {
+    return node.node === ROOT_NODE_ID_HEX
+      ? { kind: 'payload', node: node.node, payload }
+      : { kind: 'delete', node: node.node, parentBefore: null };
+  }
   return { kind: 'insert', node: node.node, parentAfter: node.parent, payload };
 }
 

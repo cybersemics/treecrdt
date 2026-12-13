@@ -915,6 +915,19 @@ async function scenarioMaterializationEventsReproduceTree(
     const { nodes } = await readAllChangedSince(engine, before);
     assertArrayEqual(nodes.map((n) => n.node).sort(), [x, y], 'both edges changed during replay');
   }
+  // Opening a new durable subscription reconstructs the listener from changedSince.
+  if (engine.onMaterializedDurable) {
+    const recovered: MaterializationEvent[] = [];
+    const subscription = await engine.onMaterializedDurable(
+      'detached',
+      (event) => void recovered.push(event),
+    );
+    await subscription.close();
+    assert(
+      durableLog(recovered).includes(`delete:${x}`),
+      'durable replay removes the detached node',
+    );
+  }
   await check('placed again', () => engine.ops.append(move(6, x, root)));
 
   const first = { type: 'first' } as const;
