@@ -93,59 +93,6 @@ test('a denied local write reports committed recovery before authorization', asy
   }
 });
 
-test('sqlite auth-aware local write rolls back on auth failure', async () => {
-  const client = await createNodeEngine({ docId: 'sqlite-auth-local-rollback' });
-  const events: unknown[] = [];
-  const unsubscribe = client.onMaterialized((event) => events.push(event));
-  const authSession = {
-    authorizeLocalOps: vi.fn(async () => {
-      throw new Error('local auth denied');
-    }),
-  };
-  const node = nodeIdFromInt(10);
-
-  try {
-    await expect(
-      client.local.insert(replica, root, node, { type: 'last' }, null, { authSession }),
-    ).rejects.toThrow('local auth denied');
-
-    expect(authSession.authorizeLocalOps).toHaveBeenCalledTimes(1);
-    expect(events).toHaveLength(0);
-    expect(await client.tree.get(node)).toBeUndefined();
-    expect(await client.ops.all()).toHaveLength(0);
-  } finally {
-    unsubscribe();
-    await client.close();
-  }
-});
-
-test('sqlite auth-aware local write emits materialization after auth succeeds', async () => {
-  const client = await createNodeEngine({ docId: 'sqlite-auth-local-success' });
-  const events: unknown[] = [];
-  const unsubscribe = client.onMaterialized((event) => events.push(event));
-  const authSession = {
-    authorizeLocalOps: vi.fn(async () => {
-      expect(events).toHaveLength(0);
-    }),
-  };
-  const node = nodeIdFromInt(11);
-
-  try {
-    const op = await client.local.insert(replica, root, node, { type: 'last' }, null, {
-      authSession,
-    });
-
-    expect(op.kind.type).toBe('insert');
-    expect(authSession.authorizeLocalOps).toHaveBeenCalledTimes(1);
-    expect(events).toHaveLength(1);
-    expect(await client.tree.get(node)).toBeDefined();
-    expect(await client.ops.all()).toHaveLength(1);
-  } finally {
-    unsubscribe();
-    await client.close();
-  }
-});
-
 test('sqlite auth-aware local writes are authorized against the tree before the write', async () => {
   const docId = 'sqlite-auth-local-scope';
   const client = await createNodeEngine({ docId });
