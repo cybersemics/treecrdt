@@ -3,6 +3,11 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  getEd25519PublicKey,
+  issueTreecrdtCapabilityTokenV1,
+  randomEd25519SecretKey,
+} from '@treecrdt/auth';
+import {
   conformanceSlugify,
   runTreecrdtEngineConformanceScenario,
   treecrdtEngineConformanceScenarios,
@@ -44,6 +49,48 @@ test('conformance registry includes materialization-event scenarios', () => {
   expect(names).toContain('materialization events: payload coalescing');
   expect(names).toContain('materialization events: defensive restore');
   expect(names).toContain('local ops: materialization changes include writeId');
+});
+
+test('a denied local write reports committed recovery before authorization', async () => {
+  const client = await createNodeEngine({ docId: 'sqlite-auth-recovery' });
+  const replica = new Uint8Array(32).fill(1);
+  const pending = nodeIdFromInt(1);
+  const denied = nodeIdFromInt(2);
+  try {
+    await client.local.insert(replica, root, pending, { type: 'last' }, null);
+    // Keep the persisted op but require replay to restore its materialized row.
+    await client.runner.exec(`
+      DELETE FROM tree_nodes WHERE parent IS NOT NULL;
+      UPDATE tree_meta SET replay_lamport = 0, replay_replica = X'', replay_counter = 0;
+    `);
+    const events = vi.fn();
+    client.onMaterialized(events);
+    const authSession = {
+      authorizeLocalOps: async () => {
+        expect(events).toHaveBeenCalledTimes(1);
+        throw new Error('denied');
+      },
+    };
+    await expect(
+      client.local.insert(replica, root, denied, { type: 'last' }, null, {
+        authSession,
+        writeId: 'denied-write',
+      }),
+    ).rejects.toThrow('denied');
+    expect(await client.tree.get(pending)).toBeDefined();
+    expect(await client.tree.get(denied)).toBeUndefined();
+    expect(await client.ops.all()).toHaveLength(1);
+    expect(events).toHaveBeenCalledTimes(1);
+    const event = events.mock.calls[0]![0];
+    expect(event.headSeq).toBe(1);
+    expect(event.changes).toContainEqual(expect.objectContaining({ node: pending }));
+    for (const change of event.changes) {
+      expect(change.node).not.toBe(denied);
+      expect(change.source?.writeIds).toBeUndefined();
+    }
+  } finally {
+    await client.close();
+  }
 });
 
 test('sqlite auth-aware local write rolls back on auth failure', async () => {
@@ -95,6 +142,60 @@ test('sqlite auth-aware local write emits materialization after auth succeeds', 
     expect(await client.ops.all()).toHaveLength(1);
   } finally {
     unsubscribe();
+    await client.close();
+  }
+});
+
+test('sqlite auth-aware local writes are authorized against the tree before the write', async () => {
+  const docId = 'sqlite-auth-local-scope';
+  const client = await createNodeEngine({ docId });
+  const issuerSk = randomEd25519SecretKey();
+  const localSk = randomEd25519SecretKey();
+  const [issuerPk, localPk] = await Promise.all([
+    getEd25519PublicKey(issuerSk),
+    getEd25519PublicKey(localSk),
+  ]);
+  const scope = nodeIdFromInt(20);
+  const outside = nodeIdFromInt(21);
+  const node = nodeIdFromInt(22);
+  const child = nodeIdFromInt(23);
+
+  try {
+    await client.local.insert(localPk, root, scope, { type: 'last' }, null);
+    await client.local.insert(localPk, root, outside, { type: 'last' }, null);
+    await client.local.insert(localPk, outside, node, { type: 'last' }, null);
+    const session = client.auth.createSession({
+      trust: { issuerPublicKeys: [issuerPk] },
+      local: {
+        privateKey: localSk,
+        publicKey: localPk,
+        capabilityTokens: [
+          issueTreecrdtCapabilityTokenV1({
+            issuerPrivateKey: issuerSk,
+            subjectPublicKey: localPk,
+            docId,
+            actions: ['write_structure', 'write_payload', 'delete', 'tombstone'],
+            rootNodeId: scope,
+          }),
+        ],
+      },
+    });
+    await session.ready;
+    const authorizeLocalOps = vi.spyOn(session, 'authorizeLocalOps');
+
+    // The source of a move is checked where the node is before the move, as peers check it.
+    await expect(
+      client.local.move(localPk, node, scope, { type: 'last' }, { authSession: session }),
+    ).rejects.toThrow('capability does not allow op');
+    expect((await (await client.tree.get(node))?.parent())?.id).toBe(outside);
+
+    // Op auth the session stores through this connection does not invalidate the minted op.
+    await client.local.insert(localPk, scope, child, { type: 'last' }, null, {
+      authSession: session,
+    });
+    expect(authorizeLocalOps).toHaveBeenCalledTimes(2);
+    expect((await (await client.tree.get(child))?.parent())?.id).toBe(scope);
+  } finally {
     await client.close();
   }
 });

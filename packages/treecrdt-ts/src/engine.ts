@@ -330,10 +330,13 @@ export type LocalWriteOptions = {
   writeId?: string;
 
   /**
-   * Authorizes the minted local op before it is exposed to callers as committed.
+   * Authorizes the minted local op before it is written. Denied candidates emit
+   * no events. Recovery of earlier ops can emit events before authorization,
+   * without the candidate's writeId.
    *
-   * SQLite clients wrap this in a savepoint so auth failures roll back the local
-   * op and defer materialization events until auth succeeds.
+   * SQLite clients hold no transaction while this runs and authorize one write
+   * per replica at a time. If another op is applied before this one is written,
+   * the op is minted and authorized again, up to four times per write.
    */
   authSession?: LocalWriteAuthSession;
 };
