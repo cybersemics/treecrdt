@@ -302,12 +302,26 @@ where
         })
     }
 
+    // An insert without bytes leaves the payload register alone. Report the retained value
+    // in the change without copying it into the operation or changing its writer.
+    fn snapshot_insert_payload(&self, changes: &mut [MaterializationChange]) -> Result<()> {
+        for change in changes {
+            if let MaterializationChange::Insert { node, payload, .. } = change {
+                if payload.is_none() {
+                    *payload = self.payloads.payload(*node)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn commit_prepared_local(
         &mut self,
         prepared: PreparedLocalOp,
     ) -> Result<(Operation, LocalFinalizePlan)> {
         let PreparedLocalOp { op, mut plan } = prepared;
         let (op, tombstone_changed) = self.commit_local(op)?;
+        self.snapshot_insert_payload(&mut plan.changes)?;
         // A local write can restore or hide the node and its ancestors, as a remote apply of the
         // same op would. The plan already reports a local delete of its own node.
         let deleted = match &op.kind {
@@ -390,7 +404,8 @@ where
             self.op_count += 1;
             self.head = Some(op.clone());
 
-            let changes = direct_materialization_changes(snapshot.parent, &op);
+            let mut changes = direct_materialization_changes(snapshot.parent, &op);
+            self.snapshot_insert_payload(&mut changes)?;
             return Ok(Some(ApplyDelta {
                 snapshot: NodeSnapshotExport {
                     parent: snapshot.parent,
@@ -411,6 +426,9 @@ where
     /// a parent-op index (`ParentOpIndex`) for partial sync, and cached
     /// tombstone flags in the [`NodeStore`]. The materialization sequence
     /// is advanced only when the operation is actually accepted.
+    ///
+    /// The delta contains raw changes, including both a payload edit and any restore it
+    /// caused. Use [`crate::apply_incremental_ops_with_delta`] for a coalesced batch outcome.
     pub fn apply_remote_with_materialization_seq<I: ParentOpIndex>(
         &mut self,
         op: Operation,
@@ -440,7 +458,8 @@ where
     ///
     /// This skips storage persistence and out-of-order detection, and is intended for callers
     /// that already reconstructed/rewound state to the correct prefix and now need to replay a
-    /// suffix in canonical op-key order.
+    /// suffix in canonical op-key order. As with [`Self::apply_remote_with_materialization_seq`],
+    /// the returned changes are raw and must remain in order until the entire batch is folded.
     pub fn apply_sorted_remote_with_materialization<I: ParentOpIndex>(
         &mut self,
         op: Operation,
@@ -453,7 +472,8 @@ where
         self.op_count = seq;
         self.head = Some(op.clone());
 
-        let changes = direct_materialization_changes(snapshot.parent, &op);
+        let mut changes = direct_materialization_changes(snapshot.parent, &op);
+        self.snapshot_insert_payload(&mut changes)?;
         self.finalize_materialized_apply(snapshot, &op, index, seq, changes)
     }
 
@@ -506,12 +526,13 @@ where
             materialization_change_from_tombstone_delta(delta, source.clone())
         }));
 
+        // Left raw for the caller to coalesce with the rest of its batch.
         Ok(ApplyDelta {
             snapshot: NodeSnapshotExport {
                 parent: snapshot.parent,
                 order_key: snapshot.order_key,
             },
-            changes: coalesce_materialization_changes(changes),
+            changes,
         })
     }
 

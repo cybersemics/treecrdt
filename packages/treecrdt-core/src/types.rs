@@ -53,10 +53,11 @@ impl MaterializationSource {
     }
 }
 
-/// A coalesced visible change produced while advancing materialized state.
+/// A change produced while advancing materialized state.
 ///
-/// This is intentionally higher-level than raw operations: a replay pass may collapse multiple
-/// operations for the same node into one final visible insert/move/delete/restore/payload change.
+/// [`ApplyDelta`] contains the raw changes for an operation. [`MaterializationOutcome`] folds
+/// those changes across a batch. Insert and restore carry the node's stored payload even when
+/// the operation itself did not write it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(tag = "kind", rename_all = "camelCase"))]
