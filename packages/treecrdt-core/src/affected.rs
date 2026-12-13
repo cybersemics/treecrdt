@@ -102,7 +102,7 @@ pub(crate) fn materialization_change_from_tombstone_delta(
         return None;
     }
 
-    let parent = delta.parent.filter(|parent| *parent != NodeId::TRASH);
+    let parent = delta.parent;
     match (delta.previous, delta.tombstoned) {
         (true, false) => Some(MaterializationChange::Restore {
             node: delta.node,
@@ -285,6 +285,8 @@ pub(crate) fn coalesce_materialization_changes(
         let payload = folded.payload;
         let payload_source = folded.payload_source;
         let mut payload_reported = false;
+        // Visibility events follow structural events, so they refer to the final edge.
+        let final_parent = folded.structure.as_ref().map(|change| change.final_parent);
         if let Some(change) = folded.structure {
             if change.inserted {
                 payload_reported = true;
@@ -310,14 +312,14 @@ pub(crate) fn coalesce_materialization_changes(
                     payload_reported = true;
                     visibility.push(MaterializationChange::Restore {
                         node,
-                        parent_after: change.last_parent,
+                        parent_after: final_parent.or(change.last_parent),
                         payload: payload.clone(),
                         source: latest_source(change.source, payload_source.clone()),
                     });
                 } else {
                     visibility.push(MaterializationChange::Delete {
                         node,
-                        parent_before: change.last_parent,
+                        parent_before: final_parent.or(change.last_parent),
                         source: change.source,
                     });
                 }

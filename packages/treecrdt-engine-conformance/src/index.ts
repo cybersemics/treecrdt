@@ -184,8 +184,8 @@ export function treecrdtEngineConformanceScenarios(): TreecrdtEngineConformanceS
       run: scenarioMaterializationEventReportsStoredPayload,
     },
     {
-      name: 'materialization events: a refused placement cannot create an edge',
-      run: scenarioRefusedPlacements,
+      name: 'materialization events: a change names the parent the node ends up under',
+      run: scenarioMaterializationEventReportsFinalParent,
     },
     {
       name: 'local ops: a write under a deleted parent reports its restore',
@@ -1123,7 +1123,9 @@ async function scenarioMaterializationEventReportsStoredPayload(
   }
 }
 
-async function scenarioRefusedPlacements(ctx: TreecrdtEngineConformanceContext): Promise<void> {
+async function scenarioMaterializationEventReportsFinalParent(
+  ctx: TreecrdtEngineConformanceContext,
+): Promise<void> {
   const rA = replicaFromLabel('rA');
   const rB = replicaFromLabel('rB');
   const root = nodeIdFromInt(0);
@@ -1154,6 +1156,17 @@ async function scenarioRefusedPlacements(ctx: TreecrdtEngineConformanceContext):
     insert(2, root, to),
     insert(3, from, node),
     insert(4, node, child),
+  ];
+  // B deletes the node knowing all of A's ops so far, and A's later edit revives it.
+  const deleted = [
+    ...tree,
+    makeDeleteOp({
+      replica: rB,
+      counter: 1,
+      lamport: 5,
+      node,
+      knownState: await versionVectorBytes(rA, 4),
+    }),
   ];
   const edit = makePayloadOp({
     replica: rA,
@@ -1187,6 +1200,11 @@ async function scenarioRefusedPlacements(ctx: TreecrdtEngineConformanceContext):
     }
     return { changes, parents };
   };
+
+  const restoreThenMove = await listen('restore, then move', deleted, (engine) =>
+    engine.ops.appendMany([edit, move(6, 7, node, to)]),
+  );
+  assertEqual(restoreThenMove.parents.get(node), to, 'restore, then move: the node is under to');
 
   // Moving `from` under its own grandchild would make a loop, so the move is refused.
   const refused = await listen('refused move', tree, (engine) =>
@@ -1226,6 +1244,39 @@ async function scenarioRefusedPlacements(ctx: TreecrdtEngineConformanceContext):
       ),
   );
   assertEqual(direct.changes.length, 0, 'direct rewind must not resurrect a refused edge');
+  // The restore must not take the parent that the refused move asked for.
+  const restoreThenRefused = await listen('restore, then refused move', deleted, (engine) =>
+    engine.ops.appendMany([edit, move(6, 7, node, child)]),
+  );
+  assertEqual(restoreThenRefused.parents.get(node), from, 'restore, then refused move');
+
+  // B's delete knows A's moves but not C's edit of the child, so the node shows until the moves
+  // arrive, late: one takes the child out of its subtree, the other takes the node to `to`.
+  const lateMoves = await listen(
+    'late moves hide the node',
+    [
+      ...tree,
+      makePayloadOp({
+        replica: replicaFromLabel('rC'),
+        counter: 1,
+        lamport: 5,
+        node: child,
+        payload: Uint8Array.of(3),
+      }),
+      makeDeleteOp({
+        replica: rB,
+        counter: 1,
+        lamport: 8,
+        node,
+        knownState: await versionVectorBytes(rA, 6),
+      }),
+    ],
+    (engine) => engine.ops.appendMany([move(5, 6, child, root), move(6, 7, node, to)]),
+  );
+  const deletion = lateMoves.changes.find((c) => c.kind === 'delete' && c.node === node);
+  assert(deletion && deletion.kind === 'delete', 'late moves hide the node: a delete is reported');
+  assertEqual(lateMoves.parents.get(node), to, 'late moves hide the node: the node moved to to');
+  assertEqual(deletion.parentBefore, to, 'late moves hide the node: the delete names to');
 }
 
 async function scenarioLocalWriteReportsRestoredParent(
