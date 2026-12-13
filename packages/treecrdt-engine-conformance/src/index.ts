@@ -184,6 +184,10 @@ export function treecrdtEngineConformanceScenarios(): TreecrdtEngineConformanceS
       run: scenarioMaterializationEventReportsStoredPayload,
     },
     {
+      name: 'materialization events: a refused placement cannot create an edge',
+      run: scenarioRefusedPlacements,
+    },
+    {
       name: 'local ops: a write under a deleted parent reports its restore',
       run: scenarioLocalWriteReportsRestoredParent,
     },
@@ -647,8 +651,10 @@ async function scenarioLocalInsertWithPayload(
     assertBytesEqual(reinsert.kind.payload ?? null, null, 're-insert op omits payload');
   });
   const change = events.flatMap((event) => event.changes).find((change) => change.node === a);
-  assert(change?.kind === 'insert', 're-insert reports the node');
-  assertBytesEqual(change.payload, payload, 're-insert reports retained payload');
+  assert(change?.kind === 'move', 'changing parent by re-insert reports a move');
+  assertEqual(change.parentBefore, root, 're-insert refreshes the old parent');
+  assertEqual(change.parentAfter, parent, 're-insert refreshes the new parent');
+  assertBytesEqual(await engine.tree.node(a).payload(), payload, 're-insert retains the payload');
 }
 
 async function scenarioLocalOpsMaterializationWriteId(
@@ -1115,6 +1121,111 @@ async function scenarioMaterializationEventReportsStoredPayload(
     const { nodes } = await readAllChangedSince(engine, since);
     assertEqual(nodes.length, 0, 'unchanged rows keep their stamps');
   }
+}
+
+async function scenarioRefusedPlacements(ctx: TreecrdtEngineConformanceContext): Promise<void> {
+  const rA = replicaFromLabel('rA');
+  const rB = replicaFromLabel('rB');
+  const root = nodeIdFromInt(0);
+  const from = nodeIdFromInt(91);
+  const to = nodeIdFromInt(92);
+  const node = nodeIdFromInt(93);
+  const child = nodeIdFromInt(94);
+  const insert = (counter: number, parent: string, inserted: string) =>
+    makeInsertOp({
+      replica: rA,
+      counter,
+      lamport: counter,
+      parent,
+      node: inserted,
+      orderKey: orderKeyFromPosition(0),
+    });
+  const move = (counter: number, lamport: number, moved: string, newParent: string) =>
+    makeMoveOp({
+      replica: rA,
+      counter,
+      lamport,
+      node: moved,
+      newParent,
+      orderKey: orderKeyFromPosition(0),
+    });
+  const tree = [
+    insert(1, root, from),
+    insert(2, root, to),
+    insert(3, from, node),
+    insert(4, node, child),
+  ];
+  const edit = makePayloadOp({
+    replica: rA,
+    counter: 5,
+    lamport: 6,
+    node,
+    payload: Uint8Array.of(2),
+  });
+
+  /** Runs `write` on a new engine holding `history`, then applies its events in order. */
+  const listen = async (
+    label: string,
+    history: Operation[],
+    write: (engine: TreecrdtEngine) => Promise<unknown>,
+  ) => {
+    const engine = await ctx.createEngine({ docId: ctx.docId, name: label });
+    await engine.ops.appendMany(history);
+    const events = await captureMaterializationEvents(
+      engine,
+      async () => void (await write(engine)),
+    );
+    const changes = events.flatMap((event) => event.changes);
+    const parents = new Map<string, string | null>();
+    for (const change of changes) {
+      if ('parentAfter' in change) parents.set(change.node, change.parentAfter ?? null);
+    }
+    for (const [id, parent] of parents) {
+      const actual = await engine.tree.node(id).parent();
+      if (!changes.some((ch) => ch.node === id && ch.kind === 'delete'))
+        assertEqual(parent, actual?.id ?? null, `${label}: the listener's parent of ${id}`);
+    }
+    return { changes, parents };
+  };
+
+  // Moving `from` under its own grandchild would make a loop, so the move is refused.
+  const refused = await listen('refused move', tree, (engine) =>
+    engine.ops.appendMany([move(5, 5, from, child)]),
+  );
+  assertEqual(refused.changes.length, 0, 'a refused remote move has no effect');
+  const refusedLocal = await listen('refused local move', tree, (engine) =>
+    engine.local.move(replicaFromLabel('r-local'), from, child, { type: 'last' }),
+  );
+  assertEqual(refusedLocal.changes.length, 0, 'a refused local move has no effect');
+  const unplaced = await listen('never placed', [], (engine) =>
+    engine.ops.appendMany([move(1, 1, node, node), move(2, 2, root, child)]),
+  );
+  assertEqual(unplaced.changes.length, 0, 'refusals cannot create edges on unplaced nodes');
+
+  const refusedInsert = await listen('refused insert', tree, (engine) =>
+    engine.local.insert(rA, child, from, { type: 'first' }, Uint8Array.of(7)),
+  );
+  const written = refusedInsert.changes[0];
+  assertEqual(refusedInsert.changes.length, 1, 'only a payload changed');
+  assert(written?.kind === 'payload', 'the refused placement still wrote bytes');
+  assertBytesEqual(written.payload, Uint8Array.of(7), 'refused insert payload');
+
+  const direct = await listen(
+    'late insert',
+    [...tree, { ...edit, meta: { ...edit.meta, lamport: 7 } }],
+    (engine) =>
+      engine.ops.append(
+        makeInsertOp({
+          replica: rB,
+          counter: 1,
+          lamport: 6,
+          node: from,
+          parent: child,
+          orderKey: orderKeyFromPosition(0),
+        }),
+      ),
+  );
+  assertEqual(direct.changes.length, 0, 'direct rewind must not resurrect a refused edge');
 }
 
 async function scenarioLocalWriteReportsRestoredParent(

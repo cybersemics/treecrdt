@@ -35,41 +35,63 @@ pub(crate) fn parent_hints_from(parent: Option<NodeId>) -> Vec<NodeId> {
     parent.into_iter().collect()
 }
 
+/// Report the edge that was actually applied. A refused insert can still update the
+/// payload, and a move that gives a detached node a place needs its full snapshot.
 pub(crate) fn direct_materialization_changes(
-    snapshot_parent: Option<NodeId>,
+    previous_parent: Option<NodeId>,
     op: &Operation,
-) -> Vec<MaterializationChange> {
+    nodes: &impl crate::NodeStore,
+    payloads: &impl crate::PayloadStore,
+) -> crate::Result<Vec<MaterializationChange>> {
     let source = Some(MaterializationSource::from_op(op));
-    let kind = &op.kind;
-    match kind {
+    let node = op.kind.node();
+    let (parent, written) = match &op.kind {
         OperationKind::Insert {
-            parent,
-            node,
-            payload,
-            ..
-        } => {
-            vec![MaterializationChange::Insert {
-                node: *node,
-                parent_after: *parent,
+            parent, payload, ..
+        } => (*parent, payload.as_ref()),
+        OperationKind::Move { new_parent, .. } => (*new_parent, None),
+        OperationKind::Payload { payload, .. } => {
+            return Ok(vec![MaterializationChange::Payload {
+                node,
                 payload: payload.clone(),
                 source,
-            }]
+            }])
         }
-        OperationKind::Move {
-            node, new_parent, ..
-        } => vec![MaterializationChange::Move {
-            node: *node,
-            parent_before: snapshot_parent.filter(|parent| *parent != NodeId::TRASH),
-            parent_after: *new_parent,
-            source,
-        }],
-        OperationKind::Payload { node, payload } => vec![MaterializationChange::Payload {
-            node: *node,
-            payload: payload.clone(),
-            source,
-        }],
-        OperationKind::Delete { .. } | OperationKind::Tombstone { .. } => Vec::new(),
+        OperationKind::Delete { .. } | OperationKind::Tombstone { .. } => return Ok(Vec::new()),
+    };
+
+    let mut changes = Vec::new();
+    if nodes.parent(node)? == Some(parent) {
+        let same_parent_insert =
+            previous_parent == Some(parent) && matches!(op.kind, OperationKind::Insert { .. });
+        if previous_parent.is_none() || same_parent_insert {
+            let payload = match written {
+                Some(bytes) => Some(bytes.clone()),
+                None => payloads.payload(node)?,
+            };
+            return Ok(vec![MaterializationChange::Insert {
+                node,
+                parent_after: parent,
+                payload,
+                source,
+            }]);
+        }
+        // A reinsert under a different parent invalidates both child lists.
+        changes.push(MaterializationChange::Move {
+            node,
+            parent_before: previous_parent,
+            parent_after: parent,
+            source: source.clone(),
+        });
     }
+    if let Some(bytes) = written {
+        changes.push(MaterializationChange::Payload {
+            node,
+            payload: Some(bytes.clone()),
+            source,
+        });
+    }
+    Ok(changes)
 }
 
 pub(crate) fn materialization_change_from_tombstone_delta(
@@ -135,7 +157,11 @@ impl NodeChanges {
         match &mut self.structure {
             Some(existing) => {
                 existing.final_parent = parent_after;
-                existing.inserted |= inserted;
+                // Keep the first published parent when an earlier move precedes a reinsert.
+                if inserted && !existing.inserted {
+                    self.payload_written = true;
+                    self.payload_source = source.clone();
+                }
                 existing.source = latest_source(existing.source.take(), source);
             }
             None => {

@@ -753,44 +753,6 @@ fn replay_frontier_in_memory<S: Storage>(
     ))
 }
 
-/// Replay records requested moves, including ones rejected by cycle checks. Report the
-/// transition from the previously published parent to the actual final parent instead.
-fn correct_replayed_moves(
-    outcome: &mut MaterializationOutcome,
-    mut parents: impl FnMut(NodeId) -> Result<(Option<NodeId>, Option<NodeId>)>,
-) -> Result<()> {
-    for mut change in std::mem::take(&mut outcome.changes) {
-        if let MaterializationChange::Move {
-            node,
-            parent_before,
-            parent_after,
-            source,
-        } = &mut change
-        {
-            let (before, after) = parents(*node)?;
-            let before = before.filter(|parent| *parent != NodeId::TRASH);
-            let Some(after) = after else {
-                if before.is_some() {
-                    outcome.changes.push(MaterializationChange::Delete {
-                        node: *node,
-                        parent_before: before,
-                        source: None,
-                    });
-                }
-                continue;
-            };
-            // A correction caused by rejecting a formerly applied move is not that move.
-            if *parent_after != after {
-                *source = None;
-            }
-            *parent_before = before;
-            *parent_after = after;
-        }
-        outcome.changes.push(change);
-    }
-    Ok(())
-}
-
 /// Try a direct rewind/replay catch-up for append-time out-of-order suffixes.
 ///
 /// This rewinds the already-materialized suffix directly on the backend stores, truncates suffix
@@ -878,15 +840,6 @@ where
         mut index,
     } = stores;
 
-    let mut parents_before = HashMap::new();
-    for op in &full_suffix_ops {
-        if let crate::ops::OperationKind::Move { node, .. } = &op.kind {
-            if let std::collections::hash_map::Entry::Vacant(entry) = parents_before.entry(*node) {
-                entry.insert(nodes.parent(*node)?);
-            }
-        }
-    }
-
     index.truncate_from(truncate_from)?;
     // The materialized suffix only set payloads, so structure already matches the frontier.
     for node in rewound_payload_nodes {
@@ -911,10 +864,8 @@ where
         } => inserted_op_ids.contains(&source.operation.id),
         _ => true,
     });
-    correct_replayed_moves(&mut run.outcome, |node| {
-        Ok((parents_before[&node], crdt.node_store().parent(node)?))
-    })?;
-
+    // The rewound suffix contains no previously applied structural operations.
+    // Forward application already compared placements with the published edges.
     flush_nodes(crdt.node_store_mut())?;
     flush_index(&mut index)?;
 

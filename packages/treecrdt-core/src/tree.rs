@@ -176,7 +176,6 @@ where
         // Excluding the node keeps Last from resolving to the node itself when it is already the
         // last child.
         let after = self.resolve_after_for_placement(parent, placement, Some(node))?;
-        let payload_after = payload.clone();
         let (replica, counter, lamport, seed) = self.next_op_meta();
         let order_key = self.allocate_child_key_after(parent, node, after, &seed)?;
 
@@ -200,12 +199,8 @@ where
             plan: LocalFinalizePlan {
                 parent_hints,
                 extra_index_records,
-                changes: vec![MaterializationChange::Insert {
-                    node,
-                    parent_after: parent,
-                    payload: payload_after,
-                    source: None,
-                }],
+                // Placement can be refused. Report the applied edge at commit.
+                changes: Vec::new(),
             },
         })
     }
@@ -249,12 +244,8 @@ where
             plan: LocalFinalizePlan {
                 parent_hints,
                 extra_index_records,
-                changes: vec![MaterializationChange::Move {
-                    node,
-                    parent_before: old_parent,
-                    parent_after: new_parent,
-                    source: None,
-                }],
+                // Placement can be refused. Report the applied edge at commit.
+                changes: Vec::new(),
             },
         })
     }
@@ -319,26 +310,29 @@ where
         })
     }
 
-    // An insert without bytes leaves the payload register alone. Report the retained value
-    // in the change without copying it into the operation or changing its writer.
-    fn snapshot_insert_payload(&self, changes: &mut [MaterializationChange]) -> Result<()> {
-        for change in changes {
-            if let MaterializationChange::Insert { node, payload, .. } = change {
-                if payload.is_none() {
-                    *payload = self.payloads.payload(*node)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
     pub fn commit_prepared_local(
         &mut self,
         prepared: PreparedLocalOp,
     ) -> Result<(Operation, LocalFinalizePlan)> {
         let PreparedLocalOp { op, mut plan } = prepared;
-        let (op, tombstone_changed) = self.commit_local(op)?;
-        self.snapshot_insert_payload(&mut plan.changes)?;
+        self.version_vector.observe(&self.replica_id, op.meta.id.counter);
+        if !self.storage.apply(op.clone())? {
+            plan.changes.clear();
+            return Ok((op, plan));
+        }
+        let snapshot = Self::apply_forward(&mut self.nodes, &mut self.payloads, &op)?;
+        if matches!(
+            op.kind,
+            OperationKind::Insert { .. } | OperationKind::Move { .. }
+        ) {
+            plan.changes =
+                direct_materialization_changes(snapshot.parent, &op, &self.nodes, &self.payloads)?;
+        }
+        let mut starts = affected_parents(snapshot.parent, &op.kind);
+        starts.push(op.kind.node());
+        let tombstone_changed = self.refresh_tombstones_upward_with_delta(starts)?;
+        self.op_count += 1;
+        self.head = Some(op.clone());
         // A local write can restore or hide the node and its ancestors, as a remote apply of the
         // same op would. The plan already reports a local delete of its own node.
         let deleted = match &op.kind {
@@ -421,8 +415,8 @@ where
             self.op_count += 1;
             self.head = Some(op.clone());
 
-            let mut changes = direct_materialization_changes(snapshot.parent, &op);
-            self.snapshot_insert_payload(&mut changes)?;
+            let changes =
+                direct_materialization_changes(snapshot.parent, &op, &self.nodes, &self.payloads)?;
             return Ok(Some(ApplyDelta {
                 snapshot: NodeSnapshotExport {
                     parent: snapshot.parent,
@@ -489,8 +483,8 @@ where
         self.op_count = seq;
         self.head = Some(op.clone());
 
-        let mut changes = direct_materialization_changes(snapshot.parent, &op);
-        self.snapshot_insert_payload(&mut changes)?;
+        let changes =
+            direct_materialization_changes(snapshot.parent, &op, &self.nodes, &self.payloads)?;
         self.finalize_materialized_apply(snapshot, &op, index, seq, changes)
     }
 
@@ -799,20 +793,6 @@ where
 
     pub(crate) fn node_store_mut(&mut self) -> &mut N {
         &mut self.nodes
-    }
-
-    fn commit_local(&mut self, op: Operation) -> Result<(Operation, Vec<TombstoneDelta>)> {
-        self.version_vector.observe(&self.replica_id, op.meta.id.counter);
-        if !self.storage.apply(op.clone())? {
-            return Ok((op, Vec::new()));
-        }
-        let snapshot = Self::apply_forward(&mut self.nodes, &mut self.payloads, &op)?;
-        let mut starts = affected_parents(snapshot.parent, &op.kind);
-        starts.push(op.kind.node());
-        let tombstone_changed = self.refresh_tombstones_upward_with_delta(starts)?;
-        self.op_count += 1;
-        self.head = Some(op.clone());
-        Ok((op, tombstone_changed))
     }
 
     fn seed(replica: &ReplicaId, counter: u64) -> Vec<u8> {
