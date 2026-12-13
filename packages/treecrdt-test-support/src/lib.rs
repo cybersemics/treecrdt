@@ -160,10 +160,8 @@ pub fn out_of_order_append_catches_up_immediately_from_frontier<
 
     harness.append_ops(&[second]);
     let outcome = harness.append_ops_with_materialization_outcome(slice::from_ref(&first));
-    assert_eq!(
-        changed_nodes(&outcome),
-        vec![NodeId::ROOT, node(1), node(2)]
-    );
+    // The second node was already published with the same parent and order.
+    assert_eq!(changed_nodes(&outcome), vec![NodeId::ROOT, node(1)]);
     assert_replay_cleared(harness);
     assert_eq!(harness.head_seq(), 2);
     assert_eq!(
@@ -173,10 +171,28 @@ pub fn out_of_order_append_catches_up_immediately_from_frontier<
     assert_eq!(harness.op_ref_counters_for_parent(NodeId::ROOT), vec![1, 2]);
 }
 
-pub fn out_of_order_losing_payload_skips_replay_frontier<H: MaterializationConformanceHarness>(
+pub fn replay_does_not_reorder_trash<H: MaterializationConformanceHarness>(harness: &H) {
+    let r = ReplicaId::new(b"trash-order");
+    let trashed = node(1);
+    harness.append_ops(&[Operation::move_node(
+        &r,
+        2,
+        2,
+        trashed,
+        NodeId::TRASH,
+        vec![],
+    )]);
+    let earlier = Operation::insert(&r, 1, 1, NodeId::ROOT, node(2), order_key_from_position(0));
+    let outcome = harness.append_ops_with_materialization_outcome(&[earlier]);
+    assert_eq!(changed_nodes(&outcome), vec![NodeId::ROOT, node(2)]);
+}
+
+pub fn out_of_order_losing_payload_updates_references_silently<
+    H: MaterializationConformanceHarness,
+>(
     harness: &H,
 ) {
-    let replica = ReplicaId::new(b"payload-shortcut");
+    let replica = ReplicaId::new(b"losing-payload");
     let payload_node = node(7);
     let insert = Operation::insert(
         &replica,
@@ -195,6 +211,18 @@ pub fn out_of_order_losing_payload_skips_replay_frontier<H: MaterializationConfo
     assert_replay_cleared(harness);
     assert_eq!(harness.head_seq(), 3);
     assert_eq!(harness.payload(payload_node), Some(vec![9]));
+    assert_eq!(
+        harness.op_ref_counters_for_parent(NodeId::ROOT),
+        vec![1, 2, 3]
+    );
+
+    let old = Operation::set_payload(&replica, 4, 1, payload_node, vec![5]);
+    let new = Operation::set_payload(&replica, 5, 5, payload_node, vec![6]);
+    let result = harness.append_ops_with_materialization_outcome(&[old, new]);
+    assert!(matches!(result.changes.as_slice(),
+        [MaterializationChange::Payload { node, payload: Some(value), .. }] if *node == payload_node && value == &[6]));
+    assert_eq!(harness.head_seq(), 5);
+    assert_eq!(harness.payload(payload_node), Some(vec![6]));
 }
 
 pub fn out_of_order_move_with_later_payload_catches_up_immediately<
@@ -391,10 +419,8 @@ pub fn replay_from_start_frontier_catches_up_immediately<H: MaterializationConfo
     harness.force_replay_from_start();
 
     let outcome = harness.append_ops_with_materialization_outcome(&[second]);
-    assert_eq!(
-        changed_nodes(&outcome),
-        vec![NodeId::ROOT, node(1), node(2)]
-    );
+    // A replay from the beginning still compares against the last published rows.
+    assert_eq!(changed_nodes(&outcome), vec![NodeId::ROOT, node(2)]);
     assert_replay_cleared(harness);
     assert_eq!(
         harness.visible_children(NodeId::ROOT),
