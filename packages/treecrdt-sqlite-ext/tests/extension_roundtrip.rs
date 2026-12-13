@@ -756,6 +756,13 @@ fn remote_append_out_of_order_move_with_later_payload_catches_up_immediately() {
 }
 
 #[test]
+fn remote_append_out_of_order_move_indexes_payload_from_before_the_move() {
+    materialization_conformance::out_of_order_move_indexes_payload_from_before_the_move(
+        &setup_conformance_harness(),
+    );
+}
+
+#[test]
 fn remote_append_out_of_order_insert_and_move_before_head_catches_up_immediately() {
     let harness = setup_conformance_harness();
     materialization_conformance::out_of_order_insert_and_move_before_head_catches_up_immediately(
@@ -776,6 +783,18 @@ fn remote_replayed_conflicting_moves_report_final_parents() {
 #[test]
 fn remote_replayed_delete_is_reported_once() {
     materialization_conformance::replayed_delete_is_reported_once(&setup_conformance_harness());
+}
+
+#[test]
+fn remote_late_op_after_rejected_self_move_keeps_accepted_parent() {
+    let harness = setup_conformance_harness();
+    materialization_conformance::late_op_after_rejected_self_move_keeps_accepted_parent(&harness);
+}
+
+#[test]
+fn remote_late_op_after_cycle_rejected_move_keeps_accepted_parent() {
+    let harness = setup_conformance_harness();
+    materialization_conformance::late_op_after_cycle_rejected_move_keeps_accepted_parent(&harness);
 }
 
 #[test]
