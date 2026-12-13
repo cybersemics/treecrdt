@@ -468,9 +468,8 @@ fn next_replay_frontier<M: MaterializationCursor>(
 
 /// Try to skip out-of-order payload ops that are already dominated by a later payload winner.
 ///
-/// This allows adapters to avoid recording a replay frontier for a narrow but common case:
-/// older payload ops that do not change materialized payload state even after being inserted
-/// earlier in the canonical log order.
+/// This classifies payload values only. A caller that persists a parent operation index
+/// must still account for skipped operations and shift later sequence positions.
 pub fn try_shortcut_out_of_order_payload_noops<M, LoadWriter, E>(
     meta: &M,
     inserted_ops: Vec<Operation>,
@@ -577,13 +576,6 @@ impl MaterializationOutcome {
             head_seq,
             changes: coalesce_materialization_changes(changes),
         }
-    }
-
-    fn merge(head_seq: u64, outcomes: impl IntoIterator<Item = MaterializationOutcome>) -> Self {
-        Self::from_changes(
-            head_seq,
-            outcomes.into_iter().flat_map(|outcome| outcome.changes).collect(),
-        )
     }
 }
 
@@ -910,6 +902,15 @@ where
         replay.apply_sorted(&mut crdt, &mut index, op)?;
     }
     let mut run = replay.finish();
+    // A previously materialized payload can win again over a late edit. Its reference
+    // has moved, but consumers already have that value.
+    run.outcome.changes.retain(|change| match change {
+        MaterializationChange::Payload {
+            source: Some(source),
+            ..
+        } => inserted_op_ids.contains(&source.operation.id),
+        _ => true,
+    });
     correct_replayed_moves(&mut run.outcome, |node| {
         Ok((parents_before[&node], crdt.node_store().parent(node)?))
     })?;
@@ -1208,7 +1209,6 @@ where
 ///
 /// Adapters still own transactions, dedupe, and concrete backend stores. This helper just
 /// centralizes the repeated control flow around:
-/// - payload noop shortcut
 /// - incremental materialization vs replay frontier scheduling
 /// - direct rewind fast path when the current batch introduced the frontier
 /// - conservative catch-up fallback
@@ -1227,7 +1227,9 @@ pub fn orchestrate_persisted_remote_append<
 >(
     meta: &M,
     inserted_ops: Vec<Operation>,
-    mut load_last_writer: LoadWriter,
+    // Retain the callback for callers using the existing append API. A writer alone
+    // cannot tell us which historical parent references to repair.
+    _load_last_writer: LoadWriter,
     mut materialize_inserted: MaterializeInserted,
     mut update_head: UpdateHead,
     mut schedule_replay: ScheduleReplay,
@@ -1263,42 +1265,15 @@ where
         inserted_ops.iter().map(|op| op.meta.id.clone()).collect();
     let had_pending_frontier = meta.state().replay_from.is_some();
 
-    let apply_result = if let Some(shortcut) =
-        try_shortcut_out_of_order_payload_noops(meta, inserted_ops.clone(), |node| {
-            load_last_writer(node)
-        })? {
-        if shortcut.remaining_ops.is_empty() {
-            update_head(&shortcut.resumed_head)?;
-            PersistedRemoteApplyResult::applied(inserted_count, shortcut.outcome)
-        } else {
-            let shortcut_meta = MaterializationState {
-                head: Some(shortcut.resumed_head.clone()),
-                replay_from: None,
-            };
-            let result = materialize_inserted(&shortcut_meta, shortcut.remaining_ops)?;
-            let Some(head) = result.head else {
-                schedule_replay(&start_replay_frontier())?;
-                return Ok(PersistedRemoteApplyResult::needs_catch_up(
-                    inserted_count,
-                    shortcut.resumed_head.seq,
-                ));
-            };
-            update_head(&head)?;
-
-            PersistedRemoteApplyResult::applied(
-                inserted_count,
-                MaterializationOutcome::merge(head.seq, [shortcut.outcome, result.outcome]),
-            )
-        }
-    } else {
-        apply_persisted_remote_ops_with_delta(
-            meta,
-            inserted_ops,
-            |inserted| materialize_inserted(meta, inserted),
-            &mut update_head,
-            &mut schedule_replay,
-        )?
-    };
+    // Even a losing payload shifts later parent-op references. Rebuild the suffix index
+    // before advancing the cursor, otherwise a future rewind truncates at the wrong op.
+    let apply_result = apply_persisted_remote_ops_with_delta(
+        meta,
+        inserted_ops,
+        |inserted| materialize_inserted(meta, inserted),
+        &mut update_head,
+        &mut schedule_replay,
+    )?;
 
     if !apply_result.catch_up_needed {
         return Ok(apply_result);

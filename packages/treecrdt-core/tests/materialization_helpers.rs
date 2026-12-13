@@ -1322,3 +1322,27 @@ fn replaying_an_unchanged_hidden_insert_does_not_show_the_node() {
     let outcome = backend.append(&[Operation::set_payload(&r, 2, 2, a, vec![2])]);
     assert!(outcome.changes.is_empty(), "{:?}", outcome.changes);
 }
+
+#[test]
+fn late_payload_before_a_move_keeps_parent_references_in_canonical_order() {
+    let r = ReplicaId::new(b"late-payload");
+    let (x, p, q) = (NodeId(1), NodeId(2), NodeId(3));
+    let history = [
+        Operation::insert(&r, 1, 1, NodeId::ROOT, p, vec![1]),
+        Operation::insert(&r, 2, 2, NodeId::ROOT, q, vec![2]),
+        Operation::insert(&r, 3, 3, p, x, vec![1]),
+        Operation::set_payload(&r, 6, 6, x, vec![2]),
+    ];
+    let backend = MemoryBackend::replayed(&history);
+    let old = Operation::set_payload(&r, 4, 4, x, vec![1]);
+    let moved = Operation::move_node(&r, 5, 5, x, q, vec![1]);
+    assert!(backend.append(std::slice::from_ref(&old)).changes.is_empty());
+    backend.append(std::slice::from_ref(&moved));
+    let canonical = MemoryBackend::replayed(&[history.to_vec(), vec![old, moved]].concat());
+    let refs = |b: &MemoryBackend| {
+        let mut refs = b.index.borrow().records.clone();
+        refs.sort();
+        refs
+    };
+    assert_eq!(refs(&backend), refs(&canonical));
+}
