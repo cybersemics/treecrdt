@@ -8,6 +8,7 @@ import type {
 } from './adapter.js';
 import { addMaterializationWriteId, emptyMaterializationOutcome } from './engine.js';
 import type {
+  LocalWriteAuthSession,
   LocalWriteOptions,
   MaterializationCursorStore,
   MaterializationEvent,
@@ -72,30 +73,23 @@ async function sqliteGetNumber(
   return value;
 }
 
-async function sqliteExec(runner: SqliteRunner, sql: string): Promise<void> {
-  await runner.exec(sql);
+function localOpSql(fn: string, argCount: number): string {
+  return `SELECT ${fn}(${Array.from({ length: argCount }, (_, i) => `?${i + 1}`).join(',')})`;
 }
 
-let localAuthSavepointCounter = 0;
-
-function decodeLocalOpResult(
+function finishLocalOp(
   raw: any,
   sql: string,
-): { op: Operation; outcome: MaterializationOutcome } {
-  const ops = decodeSqliteOps([raw.op]);
-  if (ops.length !== 1) throw new Error(`expected exactly 1 op from query: ${sql}`);
-  return {
-    op: ops[0]!,
-    outcome: decodeSqliteMaterializationOutcome(raw.outcome),
-  };
-}
-
-function emitLocalOutcome(
-  outcome: MaterializationOutcome,
   emit?: (event: MaterializationEvent) => void,
   writeId?: string,
-): void {
+): Operation {
+  const ops = decodeSqliteOps([raw.op]);
+  if (ops.length !== 1) throw new Error(`expected exactly 1 op from query: ${sql}`);
+  // Recovery belongs to earlier ops, even when the candidate is denied.
+  if (raw.recovery) emit?.(decodeSqliteMaterializationOutcome(raw.recovery));
+  const outcome = decodeSqliteMaterializationOutcome(raw.outcome);
   if (outcome.changes.length > 0) emit?.(addMaterializationWriteId(outcome, writeId));
+  return ops[0]!;
 }
 
 const ROOT_NODE_BYTES = nodeIdToBytes16(ROOT_NODE_ID_HEX);
@@ -730,45 +724,59 @@ export function createTreecrdtSqliteWriter(
 ): TreecrdtSqliteWriter {
   const replica = opts.replica;
   const replicaBytes = replicaIdToBytes(replica);
+  // Auth-checked writes take turns, so concurrent ones mint distinct ops instead of overtaking
+  // each other's authorization.
+  let authorizedWrites: Promise<unknown> = Promise.resolve();
+
+  // Authorizes the op before writing it, holding no transaction across the await, so other writes
+  // on the connection never join this one or roll back with it. The extra argument is the token
+  // of the last authorized op (none at first): the op is written only if it is minted again with
+  // that token, i.e. unchanged and with no op applied in between. Otherwise it comes back
+  // unwritten (no outcome) with a new token, to be authorized again.
+  const writeAuthorizedOp = async (
+    fn: string,
+    args: SqlCall['params'],
+    authSession: LocalWriteAuthSession,
+    writeId?: string,
+  ) => {
+    const sql = localOpSql(fn, args.length + 1);
+    const maxAuthorizations = 4;
+    let token: string | null = null;
+    for (let authorizations = 0; ; authorizations += 1) {
+      const raw: any = await sqliteGetJson(runner, sql, [...args, token]);
+      const op = finishLocalOp(raw, sql, opts.onMaterialized, writeId);
+      if (raw.outcome) return op;
+      if (authorizations === maxAuthorizations) {
+        throw new Error(
+          `treecrdt: local op was not written after ${maxAuthorizations} authorizations because other ops kept being applied meanwhile`,
+        );
+      }
+      await authSession.authorizeLocalOps([op]);
+      token = raw.token;
+    }
+  };
 
   const getLocalOp = async (
-    sql: string,
+    fn: string,
     params: SqlCall['params'],
     writeOpts?: LocalWriteOptions,
   ) => {
     const authSession = writeOpts?.authSession;
     if (!authSession) {
-      const { op, outcome } = decodeLocalOpResult(
-        await sqliteGetJson<any>(runner, sql, params),
-        sql,
-      );
-      emitLocalOutcome(outcome, opts.onMaterialized, writeOpts?.writeId);
-      return op;
+      const sql = localOpSql(fn, params.length);
+      const raw = await sqliteGetJson(runner, sql, params);
+      return finishLocalOp(raw, sql, opts.onMaterialized, writeOpts?.writeId);
     }
 
-    const savepoint = `treecrdt_local_auth_${++localAuthSavepointCounter}`;
-    let released = false;
-    await sqliteExec(runner, `SAVEPOINT ${savepoint}`);
-    try {
-      const { op, outcome } = decodeLocalOpResult(
-        await sqliteGetJson<any>(runner, sql, params),
-        sql,
-      );
-      await authSession.authorizeLocalOps([op]);
-      await sqliteExec(runner, `RELEASE ${savepoint}`);
-      released = true;
-      emitLocalOutcome(outcome, opts.onMaterialized, writeOpts?.writeId);
-      return op;
-    } catch (err) {
-      if (!released) {
-        try {
-          await sqliteExec(runner, `ROLLBACK TO ${savepoint}`);
-        } finally {
-          await sqliteExec(runner, `RELEASE ${savepoint}`);
-        }
-      }
-      throw err;
-    }
+    // Copy caller-owned bytes so that mutating them before the write lands cannot change the op.
+    const args = params.map((value) =>
+      ArrayBuffer.isView(value) ? Uint8Array.from(value as Uint8Array) : value,
+    );
+    const write = authorizedWrites.then(() =>
+      writeAuthorizedOp(fn, args, authSession, writeOpts?.writeId),
+    );
+    authorizedWrites = write.catch(() => undefined);
+    return write;
   };
 
   const insert = async (
@@ -780,7 +788,7 @@ export function createTreecrdtSqliteWriter(
     const afterNode = placement.type === 'after' ? nodeIdToBytes16(placement.after) : null;
     const payload = o.payload ?? null;
     return getLocalOp(
-      'SELECT treecrdt_local_insert(?1,?2,?3,?4,?5,?6)',
+      'treecrdt_local_insert',
       [
         replicaBytes,
         nodeIdToBytes16(parent),
@@ -801,23 +809,19 @@ export function createTreecrdtSqliteWriter(
   ) => {
     const afterNode = placement.type === 'after' ? nodeIdToBytes16(placement.after) : null;
     return getLocalOp(
-      'SELECT treecrdt_local_move(?1,?2,?3,?4,?5)',
+      'treecrdt_local_move',
       [replicaBytes, nodeIdToBytes16(node), nodeIdToBytes16(newParent), placement.type, afterNode],
       writeOpts,
     );
   };
 
   const del = async (node: string, writeOpts?: LocalWriteOptions) => {
-    return getLocalOp(
-      'SELECT treecrdt_local_delete(?1,?2)',
-      [replicaBytes, nodeIdToBytes16(node)],
-      writeOpts,
-    );
+    return getLocalOp('treecrdt_local_delete', [replicaBytes, nodeIdToBytes16(node)], writeOpts);
   };
 
   const payload = async (node: string, next: Uint8Array | null, writeOpts?: LocalWriteOptions) => {
     return getLocalOp(
-      'SELECT treecrdt_local_payload(?1,?2,?3)',
+      'treecrdt_local_payload',
       [replicaBytes, nodeIdToBytes16(node), next],
       writeOpts,
     );
