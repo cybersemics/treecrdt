@@ -564,6 +564,26 @@ pub(super) unsafe fn sqlite_column_type(stmt: *mut sqlite3_stmt, idx: c_int) -> 
     }
 }
 
+/// SQLite may return a null pointer for a zero-byte blob. Only the SQL type
+/// distinguishes a clear (NULL) from an explicitly empty value.
+pub(super) unsafe fn column_blob(
+    stmt: *mut sqlite3_stmt,
+    idx: c_int,
+) -> Result<Option<Vec<u8>>, c_int> {
+    if unsafe { sqlite_column_type(stmt, idx) } == SQLITE_NULL as c_int {
+        return Ok(None);
+    }
+    let ptr = unsafe { sqlite_column_blob(stmt, idx) } as *const u8;
+    let len = unsafe { sqlite_column_bytes(stmt, idx) } as usize;
+    if len == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    if ptr.is_null() {
+        return Err(SQLITE_ERROR as c_int);
+    }
+    Ok(Some(unsafe { slice::from_raw_parts(ptr, len) }.to_vec()))
+}
+
 pub(super) unsafe fn column_blob16(
     stmt: *mut sqlite3_stmt,
     idx: c_int,

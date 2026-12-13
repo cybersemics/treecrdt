@@ -219,15 +219,12 @@ pub(super) unsafe extern "C" fn treecrdt_ops_since(
 
 fn read_row(stmt: *mut sqlite3_stmt) -> Result<JsonOp, c_int> {
     unsafe {
-        let replica_ptr = sqlite_column_blob(stmt, 0);
-        let replica_len = sqlite_column_bytes(stmt, 0);
+        let replica = column_blob(stmt, 0)?.ok_or(SQLITE_ERROR as c_int)?;
         let counter = sqlite_column_int64(stmt, 1) as u64;
         let lamport = sqlite_column_int64(stmt, 2) as Lamport;
         let kind_ptr = sqlite_column_text(stmt, 3);
         let kind_len = sqlite_column_bytes(stmt, 3);
 
-        let replica =
-            std::slice::from_raw_parts(replica_ptr as *const u8, replica_len as usize).to_vec();
         let kind = std::str::from_utf8(std::slice::from_raw_parts(
             kind_ptr as *const u8,
             kind_len as usize,
@@ -241,43 +238,12 @@ fn read_row(stmt: *mut sqlite3_stmt) -> Result<JsonOp, c_int> {
             None => return Err(SQLITE_ERROR as c_int),
         };
         let new_parent = column_blob16(stmt, 6)?;
-        let order_key = if sqlite_column_type(stmt, 7) == SQLITE_NULL as c_int {
-            None
-        } else {
-            let ptr = sqlite_column_blob(stmt, 7) as *const u8;
-            let len = sqlite_column_bytes(stmt, 7) as usize;
-            if ptr.is_null() {
-                None
-            } else {
-                Some(slice::from_raw_parts(ptr, len).to_vec())
-            }
-        };
-        let known_state = if sqlite_column_type(stmt, 8) == SQLITE_NULL as c_int {
-            None
-        } else {
-            let ptr = sqlite_column_blob(stmt, 8) as *const u8;
-            let len = sqlite_column_bytes(stmt, 8) as usize;
-            let bytes = if len == 0 {
-                Vec::new()
-            } else if ptr.is_null() {
-                return Err(SQLITE_ERROR as c_int);
-            } else {
-                slice::from_raw_parts(ptr, len).to_vec()
-            };
-            decode_version_vector(&bytes)?;
-            Some(bytes)
-        };
-        let payload = if sqlite_column_type(stmt, 9) == SQLITE_NULL as c_int {
-            None
-        } else {
-            let ptr = sqlite_column_blob(stmt, 9) as *const u8;
-            let len = sqlite_column_bytes(stmt, 9) as usize;
-            if ptr.is_null() {
-                None
-            } else {
-                Some(slice::from_raw_parts(ptr, len).to_vec())
-            }
-        };
+        let order_key = column_blob(stmt, 7)?;
+        let known_state = column_blob(stmt, 8)?;
+        if let Some(bytes) = &known_state {
+            decode_version_vector(bytes)?;
+        }
+        let payload = column_blob(stmt, 9)?;
 
         Ok(JsonOp {
             replica,

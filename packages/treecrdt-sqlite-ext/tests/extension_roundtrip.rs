@@ -620,6 +620,110 @@ fn binary_append_validates_complete_batch_before_ingestion() {
 }
 
 #[test]
+fn full_replay_keeps_the_empty_winner_on_an_intermediate_parent() {
+    let harness = setup_conformance_harness();
+    let r = ReplicaId::new(b"full");
+    let [p, q, t, x] = [1, 2, 3, 4].map(NodeId);
+    harness.append_ops(&[
+        Operation::set_payload(&r, 1, 1, q, [42]),
+        Operation::insert(&r, 2, 2, NodeId::ROOT, p, [1]),
+        Operation::insert_with_payload(&r, 3, 3, NodeId::ROOT, q, [2], []),
+        Operation::insert(&r, 4, 4, NodeId::ROOT, t, [3]),
+        Operation::insert(&r, 5, 5, p, x, [1]),
+        Operation::move_node(&r, 7, 7, x, t, [1]),
+    ]);
+
+    // X passes through Q during replay. Repairing Q must not reinstate writer 1.
+    harness.append_ops(&[Operation::move_node(&r, 6, 6, x, q, [1])]);
+    assert_eq!(harness.payload(q), Some(Vec::new()));
+    let writer: u64 = harness
+        .conn
+        .query_row(
+            "SELECT last_counter FROM tree_payload WHERE node = ?1",
+            [node_bytes_from_id(q)],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(writer, 3);
+}
+
+#[test]
+fn direct_rewind_recognizes_an_empty_insert_as_the_previous_payload_writer() {
+    let harness = setup_conformance_harness();
+    let r = ReplicaId::new(b"direct");
+    let node = NodeId(1);
+    harness.append_ops(&[
+        Operation::insert_with_payload(&r, 1, 1, NodeId::ROOT, node, [1], []),
+        Operation::set_payload(&r, 3, 3, node, [42]),
+    ]);
+    harness.append_ops(&[Operation::move_node(&r, 2, 2, node, NodeId(2), [1])]);
+    assert_eq!(harness.visible_children(NodeId(2)), vec![node]);
+    assert_eq!(harness.payload(node), Some(vec![42]));
+}
+
+#[test]
+fn restoring_a_parent_reports_its_empty_payload() {
+    let harness = setup_conformance_harness();
+    let r = ReplicaId::new(b"restore");
+    let node = NodeId(1);
+    let mut known = VersionVector::new();
+    known.observe(&r, 1);
+    harness.append_ops(&[
+        Operation::insert_with_payload(&r, 1, 1, NodeId::ROOT, node, [1], []),
+        Operation::delete(&r, 2, 2, node, Some(known)),
+    ]);
+    let child = Operation::insert(&r, 3, 3, node, NodeId(2), [1]);
+    let outcome = harness.append_ops_with_materialization_outcome(&[child]);
+    assert!(outcome.changes.iter().any(|change| matches!(
+        change, MaterializationChange::Restore { node: restored, payload: Some(bytes), .. }
+            if *restored == node && bytes.is_empty()
+    )));
+}
+
+#[test]
+fn scalar_writes_and_op_reads_distinguish_empty_bytes_from_null() {
+    let conn = setup_conn();
+    let node = node_bytes(1);
+    let insert: String = conn
+        .query_row(
+            "SELECT treecrdt_local_insert(X'01', zeroblob(16), ?1, 'last', NULL, X'')",
+            [&node],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        decode_ops_or_local_result(&insert)[0].payload,
+        Some(Vec::new())
+    );
+    assert_eq!(payload_bytes(&conn, &node), Some(Vec::new()));
+
+    // NULL on an insert omits the write. NULL on a payload op clears the value.
+    let _: String = conn
+        .query_row(
+            "SELECT treecrdt_append_op(X'01', 2, 2, 'insert', zeroblob(16), ?1, NULL, X'01', NULL)",
+            [&node],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(payload_bytes(&conn, &node), Some(Vec::new()));
+
+    for (counter, value) in [(3, None), (4, Some(Vec::<u8>::new()))] {
+        let _: String = conn
+            .query_row(
+                "SELECT treecrdt_append_op(X'01', ?1, ?1, 'payload', NULL, ?2, NULL, NULL, ?3)",
+                rusqlite::params![counter, node, value],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(payload_bytes(&conn, &node), value);
+    }
+    let ops: String = conn.query_row("SELECT treecrdt_ops_since(0)", [], |row| row.get(0)).unwrap();
+    let payloads: Vec<_> =
+        decode_ops_or_local_result(&ops).into_iter().map(|op| op.payload).collect();
+    assert_eq!(payloads, [Some(Vec::new()), None, None, Some(Vec::new())]);
+}
+
+#[test]
 fn remote_append_materializes_only_inserted_ops() {
     let harness = setup_conformance_harness();
     materialization_conformance::append_batch_materializes_only_inserted_ops(&harness);
@@ -979,6 +1083,12 @@ fn local_move_to_trash_returns_empty_order_key() {
     let op = &ops[0];
     assert_eq!(op.kind, "move");
     assert!(op.order_key.as_ref().unwrap().is_empty());
+    let json: String =
+        conn.query_row("SELECT treecrdt_ops_since(1)", [], |row| row.get(0)).unwrap();
+    assert_eq!(
+        decode_ops_or_local_result(&json)[0].order_key,
+        Some(Vec::new())
+    );
 }
 
 #[test]

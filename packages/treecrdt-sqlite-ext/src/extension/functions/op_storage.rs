@@ -40,17 +40,9 @@ fn read_operation_row(stmt: *mut sqlite3_stmt) -> treecrdt_core::Result<treecrdt
         .ok_or_else(|| sqlite_rc_error(SQLITE_ERROR as c_int, "node missing"))?;
     let new_parent = unsafe { column_blob16(stmt, 6) }
         .map_err(|rc| sqlite_rc_error(rc, "read new_parent failed"))?;
-    let order_key = if unsafe { sqlite_column_type(stmt, 7) } == SQLITE_NULL as c_int {
-        Vec::new()
-    } else {
-        let ptr = unsafe { sqlite_column_blob(stmt, 7) } as *const u8;
-        let len = unsafe { sqlite_column_bytes(stmt, 7) } as usize;
-        if ptr.is_null() {
-            Vec::new()
-        } else {
-            unsafe { slice::from_raw_parts(ptr, len) }.to_vec()
-        }
-    };
+    let order_key = unsafe { column_blob(stmt, 7) }
+        .map_err(|rc| sqlite_rc_error(rc, "read order_key failed"))?
+        .unwrap_or_default();
 
     let known_state = if unsafe { sqlite_column_type(stmt, 8) } == SQLITE_NULL as c_int {
         None
@@ -70,17 +62,8 @@ fn read_operation_row(stmt: *mut sqlite3_stmt) -> treecrdt_core::Result<treecrdt
         Some(VersionVector::decode(bytes)?)
     };
 
-    let payload = if unsafe { sqlite_column_type(stmt, 9) } == SQLITE_NULL as c_int {
-        None
-    } else {
-        let ptr = unsafe { sqlite_column_blob(stmt, 9) } as *const u8;
-        let len = unsafe { sqlite_column_bytes(stmt, 9) } as usize;
-        if ptr.is_null() {
-            None
-        } else {
-            Some(unsafe { slice::from_raw_parts(ptr, len) }.to_vec())
-        }
-    };
+    let payload =
+        unsafe { column_blob(stmt, 9) }.map_err(|rc| sqlite_rc_error(rc, "read payload failed"))?;
 
     let op_kind = match kind {
         "insert" => {
