@@ -172,6 +172,10 @@ export function treecrdtEngineConformanceScenarios(): TreecrdtEngineConformanceS
       run: scenarioMaterializationEventPayloadCoalescing,
     },
     {
+      name: 'materialization events: a late batch whose replay deletes and restores a node',
+      run: scenarioLateBatchReplaysDeleteAndRestore,
+    },
+    {
       name: 'materialization events: defensive restore',
       run: scenarioMaterializationEventDefensiveRestore,
     },
@@ -278,6 +282,10 @@ export function treecrdtEngineConformanceScenarios(): TreecrdtEngineConformanceS
     {
       name: 'defensive delete: out-of-order child insert restores parent',
       run: scenarioDefensiveDeleteOutOfOrderChildInsert,
+    },
+    {
+      name: 'defensive delete: a late move that rejects a reviving move hides the node again',
+      run: scenarioDefensiveDeleteLateMoveRejectsRevivingMove,
     },
     {
       name: 'sync auth: signed ops and defensive deletes converge (COSE+CWT)',
@@ -860,6 +868,49 @@ async function scenarioMaterializationEventPayloadCoalescing(
   assertBytesEqual(payloadChanges[0].payload, new Uint8Array([2]), 'payload change final bytes');
 }
 
+async function scenarioLateBatchReplaysDeleteAndRestore(
+  ctx: TreecrdtEngineConformanceContext,
+): Promise<void> {
+  const a = ctx.engine;
+  const b = await ctx.createEngine({ docId: ctx.docId, name: 'peer-b' });
+  const rA = replicaFromLabel('rA');
+  const rB = replicaFromLabel('rB');
+  const encoder = new TextEncoder();
+  const root = nodeIdFromInt(0);
+  const node = nodeIdFromInt(33);
+
+  await a.local.insert(rA, root, node, { type: 'last' }, null);
+  await a.local.payload(rA, node, encoder.encode('a'));
+  await b.ops.appendMany(await a.ops.all());
+  // A deletes the node; B, unaware, writes a payload that restores it. B's ops arrive late, so A
+  // replays its suffix: the delete, then the restore.
+  await a.local.insert(rA, root, nodeIdFromInt(34), { type: 'last' }, null);
+  await a.local.delete(rA, node);
+  await b.local.insert(rB, root, nodeIdFromInt(35), { type: 'last' }, null);
+  await b.local.payload(rB, node, encoder.encode('b'));
+  const cursor = a.tree.changedSince ? (await readAllChangedSince(a, 0)).headSeq : 0;
+
+  const events = await captureMaterializationEvents(a, async () => {
+    await a.ops.appendMany(await b.ops.all());
+  });
+  const restored = await a.tree.get(node);
+  assert(restored, 'the node is visible again');
+  assertBytesEqual(await restored.payload(), encoder.encode('b'), 'the restoring payload wins');
+  assert(
+    events.some((event) =>
+      event.changes.some((change) => change.kind === 'restore' && change.node === node),
+    ),
+    'the event reports the restore',
+  );
+  if (a.tree.changedSince) {
+    const { nodes } = await readAllChangedSince(a, cursor);
+    assert(
+      nodes.some((n) => n.node === node && !n.tombstone),
+      'changedSince lists the restored node',
+    );
+  }
+}
+
 async function scenarioMaterializationEventDefensiveRestore(
   ctx: TreecrdtEngineConformanceContext,
 ): Promise<void> {
@@ -899,11 +950,8 @@ async function scenarioMaterializationEventDefensiveRestore(
     deletion.meta.knownState,
     'receiver must preserve exact delete knownState bytes',
   );
-  assert(deleteEvents.length > 0, 'received delete must emit a materialization event');
-  assertEventNodeRefsSortedUnique(
-    materializationEventNodeRefs(deleteEvents[deleteEvents.length - 1]!),
-    'received delete event node refs',
-  );
+  // B had already published both nodes. The late delete loses to the unseen child.
+  assertEqual(deleteEvents.length, 0, 'a defended delete leaves the published tree unchanged');
   assertArrayEqual(
     (await b.tree.root.children()).map((node) => node.id),
     [parent],
@@ -2264,6 +2312,82 @@ async function scenarioDefensiveDeleteOutOfOrderChildInsert(
     'child visible under restored parent',
   );
   assertEqual(await engine.tree.nodeCount(), 2, 'nodeCount after restore');
+}
+
+async function scenarioDefensiveDeleteLateMoveRejectsRevivingMove(
+  ctx: TreecrdtEngineConformanceContext,
+): Promise<void> {
+  const ordered = ctx.engine;
+  const late = await ctx.createEngine({ docId: ctx.docId, name: 'peer-b' });
+  const rA = replicaFromLabel('rA');
+  const root = nodeIdFromInt(0);
+  const g = nodeIdFromInt(1);
+  const d = nodeIdFromInt(2);
+  const t = nodeIdFromInt(3);
+  const n = nodeIdFromInt(4);
+  const key = orderKeyFromPosition(0);
+
+  // ROOT -> g -> d -> t and ROOT -> n, then a delete of d that has seen d's subtree.
+  const base = [
+    makeInsertOp({ replica: rA, counter: 1, lamport: 1, parent: root, node: g, orderKey: key }),
+    makeInsertOp({ replica: rA, counter: 2, lamport: 2, parent: g, node: d, orderKey: key }),
+    makeInsertOp({ replica: rA, counter: 3, lamport: 3, parent: d, node: t, orderKey: key }),
+    makeInsertOp({ replica: rA, counter: 4, lamport: 4, parent: root, node: n, orderKey: key }),
+    makeDeleteOp({
+      replica: rA,
+      counter: 5,
+      lamport: 5,
+      node: d,
+      knownState: await versionVectorBytes(rA, 4),
+    }),
+  ];
+  // Moving g under n first turns moving n under t into a cycle, so that move must not revive d.
+  const moveGUnderN = makeMoveOp({
+    replica: replicaFromLabel('rB'),
+    counter: 1,
+    lamport: 6,
+    node: g,
+    newParent: n,
+    orderKey: key,
+  });
+  const moveNUnderT = makeMoveOp({
+    replica: replicaFromLabel('rC'),
+    counter: 1,
+    lamport: 7,
+    node: n,
+    newParent: t,
+    orderKey: key,
+  });
+
+  await ordered.ops.appendMany(base);
+  await ordered.ops.append(moveGUnderN);
+  await ordered.ops.append(moveNUnderT);
+
+  await late.ops.appendMany(base);
+  await late.ops.append(moveNUnderT);
+  assertArrayEqual(
+    (await late.tree.node(g).children()).map((node) => node.id),
+    [d],
+    'moving n under t revives d',
+  );
+  const events = await captureMaterializationEvents(late, () => late.ops.append(moveGUnderN));
+
+  const rows = async (engine: TreecrdtEngine) =>
+    (await engine.tree.dump()).map((row) =>
+      [row.node, row.parent, row.orderKey && bytesToHex(row.orderKey), row.tombstone].join(':'),
+    );
+  assertArrayEqual(
+    (await ordered.tree.node(g).children()).map((node) => node.id),
+    [],
+    'd stays deleted in canonical order',
+  );
+  assertArrayEqual(await rows(late), await rows(ordered), 'late replica matches canonical order');
+  assert(
+    events.some((event) =>
+      event.changes.some((change) => change.kind === 'delete' && change.node === d),
+    ),
+    'the late move reports d deleted again',
+  );
 }
 
 async function scenarioPersistenceMaterializedTreeReopen(

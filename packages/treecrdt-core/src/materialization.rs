@@ -1,14 +1,15 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
-use crate::affected::coalesce_materialization_changes;
-use crate::ops::{cmp_op_key, cmp_ops, Operation};
+use crate::affected::{affected_parents, coalesce_materialization_changes};
+use crate::ops::{cmp_op_key, cmp_ops, Operation, OperationKind};
 use crate::traits::{
     Clock, ExactNodeStore, ExactPayloadStore, LamportClock, MemoryNodeStore, MemoryPayloadStore,
     MemoryStorage, NodeStore, NoopStorage, ParentOpIndex, PayloadStore, Storage,
     TruncatingParentOpIndex,
 };
 use crate::tree::TreeCrdt;
+use crate::types::{MaterializationSource, MaterializationSourceOperation};
 use crate::{
     Error, Lamport, MaterializationChange, MaterializationOutcome, NodeId, OperationId, ReplicaId,
     Result,
@@ -284,69 +285,30 @@ impl TruncatingParentOpIndex for RecordingIndex {
 struct RebuiltMaterialization {
     crdt: TreeCrdt<NoopStorage, LamportClock, MemoryNodeStore, MemoryPayloadStore>,
     index: RecordingIndex,
+    // Keep operation attribution separate from the published-to-final state comparison.
+    placements: HashMap<NodeId, MaterializationSource>,
     head: Option<Operation>,
     seq: u64,
-}
-
-enum ReplayChangeScope<'a> {
-    All,
-    FromFrontier(&'a MaterializationFrontier),
-}
-
-impl ReplayChangeScope<'_> {
-    fn includes(&self, op: &Operation) -> bool {
-        match self {
-            Self::All => true,
-            Self::FromFrontier(frontier) => {
-                cmp_frontiers(&frontier_from_op(op), frontier) != Ordering::Less
-            }
-        }
-    }
 }
 
 struct ReplayRun {
     head: Option<Operation>,
     seq: u64,
-    prefix_seq: u64,
     outcome: MaterializationOutcome,
 }
 
-struct ReplayAccumulator<'a> {
+#[derive(Default)]
+struct ReplayAccumulator {
     seq: u64,
     head: Option<Operation>,
     changes: Vec<MaterializationChange>,
-    prefix_seq: Option<u64>,
-    change_scope: ReplayChangeScope<'a>,
 }
 
-impl<'a> ReplayAccumulator<'a> {
-    fn new(seq: u64, change_scope: ReplayChangeScope<'a>) -> Self {
+impl ReplayAccumulator {
+    fn new(seq: u64) -> Self {
         Self {
             seq,
-            head: None,
-            changes: Vec::new(),
-            prefix_seq: None,
-            change_scope,
-        }
-    }
-
-    fn before_op(&mut self, op: &Operation) -> bool {
-        let collect = self.change_scope.includes(op);
-        if collect && self.prefix_seq.is_none() {
-            self.prefix_seq = Some(self.seq);
-        }
-        collect
-    }
-
-    fn record_applied(
-        &mut self,
-        op: Operation,
-        collect: bool,
-        changes: Vec<MaterializationChange>,
-    ) {
-        self.head = Some(op);
-        if collect {
-            self.changes.extend(changes);
+            ..Self::default()
         }
     }
 
@@ -355,16 +317,12 @@ impl<'a> ReplayAccumulator<'a> {
         crdt: &mut TreeCrdt<impl Storage, impl Clock, impl NodeStore, impl PayloadStore>,
         index: &mut impl ParentOpIndex,
         op: Operation,
-        rejected_op_error: Option<&'static str>,
     ) -> Result<()> {
-        let collect = self.before_op(&op);
-        match crdt.apply_remote_with_materialization_seq(op.clone(), index, &mut self.seq)? {
-            Some(delta) => self.record_applied(op, collect, delta.changes),
-            None => {
-                if let Some(message) = rejected_op_error {
-                    return Err(Error::Storage(message.into()));
-                }
-            }
+        if let Some(delta) =
+            crdt.apply_remote_with_materialization_seq(op.clone(), index, &mut self.seq)?
+        {
+            self.head = Some(op);
+            self.changes.extend(delta.changes);
         }
         Ok(())
     }
@@ -375,10 +333,10 @@ impl<'a> ReplayAccumulator<'a> {
         index: &mut impl ParentOpIndex,
         op: Operation,
     ) -> Result<()> {
-        let collect = self.before_op(&op);
         self.seq = self.seq.saturating_add(1);
         let delta = crdt.apply_sorted_remote_with_materialization(op.clone(), index, self.seq)?;
-        self.record_applied(op, collect, delta.changes);
+        self.head = Some(op);
+        self.changes.extend(delta.changes);
         Ok(())
     }
 
@@ -386,7 +344,6 @@ impl<'a> ReplayAccumulator<'a> {
         ReplayRun {
             head: self.head,
             seq: self.seq,
-            prefix_seq: self.prefix_seq.unwrap_or(self.seq),
             outcome: MaterializationOutcome::from_changes(self.seq, self.changes),
         }
     }
@@ -679,9 +636,9 @@ where
         }
     }
 
-    let mut replay = ReplayAccumulator::new(state.head_seq(), ReplayChangeScope::All);
+    let mut replay = ReplayAccumulator::new(state.head_seq());
     for op in ops {
-        replay.apply_remote(crdt, index, op, None)?;
+        replay.apply_remote(crdt, index, op)?;
     }
     let run = replay.finish();
 
@@ -749,7 +706,7 @@ fn replay_frontier_in_memory<S: Storage>(
     storage: &S,
     frontier: &MaterializationFrontier,
     replica_id: &ReplicaId,
-) -> Result<(RebuiltMaterialization, u64, MaterializationOutcome)> {
+) -> Result<(RebuiltMaterialization, u64, Vec<NodeId>)> {
     let mut crdt = TreeCrdt::with_stores(
         replica_id.clone(),
         NoopStorage,
@@ -758,29 +715,49 @@ fn replay_frontier_in_memory<S: Storage>(
         MemoryPayloadStore::default(),
     )?;
     let mut index = RecordingIndex::default();
-    let mut replay = ReplayAccumulator::new(0, ReplayChangeScope::FromFrontier(frontier));
+    let mut placements = HashMap::new();
+    let mut touched = Vec::new();
+    let mut head = None;
+    let mut seq = 0u64;
+    let mut prefix_seq = 0;
 
     storage.scan_since(0, &mut |op| {
-        replay.apply_remote(
-            &mut crdt,
-            &mut index,
-            op,
-            Some("frontier replay unexpectedly required nested catch-up"),
-        )
+        let in_suffix = cmp_frontiers(&frontier_from_op(&op), frontier) != Ordering::Less;
+        seq += 1;
+        let delta = crdt.apply_sorted_remote_with_materialization(op.clone(), &mut index, seq)?;
+        if in_suffix {
+            // Include intermediate parents even if later operations undo their visible effects.
+            let node = op.kind.node();
+            touched.push(node);
+            touched.extend(affected_parents(delta.snapshot.parent, &op.kind));
+            let placement = match op.kind {
+                OperationKind::Insert { parent, .. } => Some(parent),
+                OperationKind::Move { new_parent, .. } => Some(new_parent),
+                _ => None,
+            };
+            if let Some(parent) = placement {
+                // Refused moves and inserts have no claim on the surviving edge.
+                if crdt.node_store().parent(node)? == Some(parent) {
+                    placements.insert(node, MaterializationSource::from_op(&op));
+                }
+            }
+        } else {
+            prefix_seq += 1;
+        }
+        head = Some(op);
+        Ok(())
     })?;
 
-    let run = replay.finish();
-    let prefix_seq = run.prefix_seq;
-    let outcome = run.outcome;
     Ok((
         RebuiltMaterialization {
             crdt,
             index,
-            head: run.head,
-            seq: run.seq,
+            placements,
+            head,
+            seq,
         },
         prefix_seq,
-        outcome,
+        touched,
     ))
 }
 
@@ -928,7 +905,7 @@ where
     // invalidated suffix. Replaying `full_suffix_ops` forward rebuilds only the corrected suffix.
     let mut crdt = TreeCrdt::with_stores(replica_id, NoopStorage, clock, nodes, payloads)?;
 
-    let mut replay = ReplayAccumulator::new(prefix_seq, ReplayChangeScope::All);
+    let mut replay = ReplayAccumulator::new(prefix_seq);
     for op in full_suffix_ops {
         replay.apply_sorted(&mut crdt, &mut index, op)?;
     }
@@ -967,76 +944,120 @@ where
     let mut patch_changes = Vec::new();
 
     for node in affected_nodes {
-        let existed_before = nodes.exists(*node)?;
-        let previous_parent = if existed_before {
-            nodes.parent(*node)?
-        } else {
-            None
-        };
-        let previous_tombstone = if existed_before {
-            Some(nodes.tombstone(*node)?)
-        } else {
-            None
-        };
-        let final_parent = rebuilt.crdt.node_store_mut().parent(*node)?;
-        let final_tombstone = rebuilt.crdt.node_store_mut().tombstone(*node)?;
+        let final_nodes = rebuilt.crdt.node_store();
+        // A refused move of ROOT can name a target which was never created.
+        if !final_nodes.exists(*node)? {
+            continue;
+        }
+        let existed = nodes.exists(*node)?;
+        let previous_parent = nodes.parent(*node)?;
+        let previous_tombstone = existed && nodes.tombstone(*node)?;
+        let final_parent = final_nodes.parent(*node)?;
+        let final_tombstone = final_nodes.tombstone(*node)?;
+        let order_key = final_nodes.order_key(*node)?;
+        let edge_changed =
+            previous_parent != final_parent || (existed && nodes.order_key(*node)? != order_key);
+        let writer = rebuilt.crdt.payload_last_writer(*node)?;
+        let payload = rebuilt.crdt.payload(*node)?;
+        let payload_changed = payloads.last_writer(*node)? != writer;
+        let before = previous_parent.filter(|p| *p != NodeId::TRASH);
+        let after = final_parent.filter(|p| *p != NodeId::TRASH);
 
-        nodes.ensure_node(*node)?;
-        nodes.detach(*node)?;
-
-        if let Some(parent) = final_parent {
-            let order_key = rebuilt.crdt.node_store_mut().order_key(*node)?.unwrap_or_default();
-            nodes.attach(*node, parent, order_key)?;
+        // Replay starts at a historical prefix. Only the difference from the previously
+        // published state can tell us whether this node lost its place or changed visibility.
+        let source = rebuilt.placements.remove(node);
+        if let Some(parent_after) =
+            final_parent.filter(|_| !(previous_tombstone && final_tombstone))
+        {
+            // A first placement (including a move of a detached row) needs a full payload
+            // snapshot, even if an earlier batch already stored that payload.
+            if previous_parent.is_none() {
+                patch_changes.push(MaterializationChange::Insert {
+                    node: *node,
+                    parent_after,
+                    payload: payload.clone(),
+                    source,
+                });
+            } else if edge_changed {
+                patch_changes.push(MaterializationChange::Move {
+                    node: *node,
+                    parent_before: before,
+                    parent_after,
+                    source,
+                });
+            }
+        }
+        let detached = before.is_some() && final_parent.is_none();
+        // changedSince also exposes hidden rows' parent and order. Stamp a changed edge
+        // without publishing a placement that would bring the node back into a listener.
+        if detached || (final_tombstone && (!previous_tombstone || edge_changed)) {
+            patch_changes.push(MaterializationChange::Delete {
+                node: *node,
+                parent_before: after.or(before),
+                source: None,
+            });
+        } else if previous_tombstone && !final_tombstone {
+            patch_changes.push(MaterializationChange::Restore {
+                node: *node,
+                parent_after: after,
+                payload: payload.clone(),
+                source: None,
+            });
+        } else if payload_changed && !final_tombstone {
+            patch_changes.push(MaterializationChange::Payload {
+                node: *node,
+                payload: payload.clone(),
+                source: writer.clone().map(|(lamport, id)| MaterializationSource {
+                    operation: MaterializationSourceOperation { id, lamport },
+                }),
+            });
         }
 
-        nodes.set_tombstone(*node, final_tombstone)?;
-
-        if let Some(previous_tombstone) = previous_tombstone {
-            match (previous_tombstone, final_tombstone) {
-                (true, false) => patch_changes.push(MaterializationChange::Restore {
-                    node: *node,
-                    parent_after: final_parent.filter(|parent| *parent != NodeId::TRASH),
-                    payload: rebuilt.crdt.payload(*node)?,
-                    source: None,
-                }),
-                (false, true) => patch_changes.push(MaterializationChange::Delete {
-                    node: *node,
-                    parent_before: previous_parent.filter(|parent| *parent != NodeId::TRASH),
-                    source: None,
-                }),
-                _ => {}
+        if !existed {
+            nodes.ensure_node(*node)?;
+        }
+        if edge_changed {
+            nodes.detach(*node)?;
+            if let Some(parent) = final_parent {
+                nodes.attach(*node, parent, order_key.unwrap_or_default())?;
             }
+        }
+        if previous_tombstone != final_tombstone {
+            nodes.set_tombstone(*node, final_tombstone)?;
         }
 
         // These are exact setters on purpose: the backend may already contain newer-looking merged
         // values from the stale suffix, so fallback catch-up must overwrite them with the rebuilt
         // post-replay state rather than merge again.
         let last_change = rebuilt.crdt.node_store_mut().last_change(*node)?;
-        nodes.set_last_change_exact(*node, &last_change)?;
+        // Replay from the start is also the recovery path for undecodable vectors.
+        // Overwrite them directly. A normal suffix replay can avoid unchanged writes.
+        if prefix_seq == 0 || nodes.last_change(*node)? != last_change {
+            nodes.set_last_change_exact(*node, &last_change)?;
+        }
 
         let deleted_at = rebuilt.crdt.node_store_mut().deleted_at(*node)?;
-        nodes.set_deleted_at_exact(*node, deleted_at.as_ref())?;
+        if prefix_seq == 0 || nodes.deleted_at(*node)? != deleted_at {
+            nodes.set_deleted_at_exact(*node, deleted_at.as_ref())?;
+        }
 
-        if let Some(writer) = rebuilt.crdt.payload_last_writer(*node)? {
-            payloads.set_payload(*node, rebuilt.crdt.payload(*node)?, writer)?;
-        } else {
-            payloads.clear_payload(*node)?;
+        if payload_changed {
+            if let Some(writer) = writer {
+                payloads.set_payload(*node, payload, writer)?;
+            } else {
+                payloads.clear_payload(*node)?;
+            }
         }
     }
 
-    let mut records: Vec<_> = rebuilt
-        .index
-        .records
-        .iter()
-        .filter(|(_, _, seq)| *seq >= truncate_from)
-        .cloned()
-        .collect();
-    records.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)).then_with(|| a.1.cmp(&b.1)));
-    for (parent, op_id, seq) in records {
-        index.record(parent, &op_id, seq)?;
+    // scan_since records references in canonical sequence order.
+    for (parent, op_id, seq) in &rebuilt.index.records {
+        if *seq >= truncate_from {
+            index.record(*parent, op_id, *seq)?;
+        }
     }
 
-    Ok(MaterializationOutcome::from_changes(rebuilt.seq, patch_changes).changes)
+    Ok(patch_changes)
 }
 
 /// Catch backend materialized state up from a replay frontier by patching affected backend rows
@@ -1079,24 +1100,25 @@ where
         mut index,
     } = stores;
 
-    let (mut rebuilt, prefix_seq, mut replay_outcome) =
+    let (mut rebuilt, prefix_seq, mut affected_nodes) =
         replay_frontier_in_memory(&storage, frontier, &replica_id)?;
-    let mut affected_nodes = replay_outcome.affected_nodes();
+    // Patch every touched node, plus its ancestors before and after the replay: tombstones
+    // depend on subtrees.
+    // Each op adds its node and parents, so drop repeats before looking up their parents.
+    affected_nodes.sort();
+    affected_nodes.dedup();
     let mut seen_nodes: HashSet<NodeId> = affected_nodes.iter().copied().collect();
     let mut idx = 0usize;
     while idx < affected_nodes.len() {
-        if let Some(parent) = rebuilt.crdt.node_store_mut().parent(affected_nodes[idx])? {
+        let node = affected_nodes[idx];
+        let parents = [nodes.parent(node)?, rebuilt.crdt.node_store().parent(node)?];
+        for parent in parents.into_iter().flatten() {
             if parent != NodeId::ROOT && parent != NodeId::TRASH && seen_nodes.insert(parent) {
                 affected_nodes.push(parent);
             }
         }
         idx += 1;
     }
-    affected_nodes.sort();
-    affected_nodes.dedup();
-    correct_replayed_moves(&mut replay_outcome, |node| {
-        Ok((nodes.parent(node)?, rebuilt.crdt.node_store().parent(node)?))
-    })?;
     let patch_changes = patch_final_state_in_place(
         &mut rebuilt,
         prefix_seq,
@@ -1109,31 +1131,12 @@ where
     flush_nodes(&mut nodes)?;
     flush_index(&mut index)?;
 
-    // Replay and row repair can both report the same visibility transition. These are
-    // duplicate observations, not two toggles for the coalescer to cancel out. Prefer
-    // repair's fields, which describe the previously persisted and final states.
-    let visibility_key = |change: &MaterializationChange| match change {
-        MaterializationChange::Delete { node, .. } => Some((*node, false)),
-        MaterializationChange::Restore { node, .. } => Some((*node, true)),
-        _ => None,
-    };
-    let repaired_visibility: HashSet<_> = patch_changes.iter().filter_map(visibility_key).collect();
-    replay_outcome.changes.retain(|change| {
-        visibility_key(change).is_none_or(|key| !repaired_visibility.contains(&key))
-    });
-
     Ok(CatchUpResult {
         head: rebuilt
             .head
             .as_ref()
             .map(|head| MaterializationHead::from_op(head, rebuilt.seq)),
-        outcome: MaterializationOutcome::merge(
-            rebuilt.seq,
-            [
-                replay_outcome,
-                MaterializationOutcome::from_changes(rebuilt.seq, patch_changes),
-            ],
-        ),
+        outcome: MaterializationOutcome::from_changes(rebuilt.seq, patch_changes),
     })
 }
 

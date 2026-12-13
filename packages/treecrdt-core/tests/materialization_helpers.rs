@@ -1197,3 +1197,128 @@ fn late_append_after_rejected_move_whose_cycle_was_undone_matches_replay() {
     let late = Operation::move_node(&remote, 1, 6, c, a, vec![0x10]);
     assert_late_append_matches_replay(history, late);
 }
+
+#[test]
+fn refused_root_move_does_not_create_a_replay_target() {
+    let r = ReplicaId::new(b"root-move");
+    let history = vec![
+        Operation::insert(&r, 1, 1, NodeId::ROOT, NodeId(1), vec![1]),
+        Operation::move_node(&r, 3, 3, NodeId::ROOT, NodeId(99), vec![2]),
+        Operation::move_node(&r, 4, 4, NodeId::ROOT, NodeId(1), vec![3]),
+    ];
+    assert_late_append_matches_replay(history, Operation::tombstone(&r, 2, 2, NodeId(2)));
+}
+
+#[test]
+fn late_move_that_detaches_a_revived_node_reports_the_lost_placement() {
+    let r = ReplicaId::new(b"placed");
+    let (x, y) = (NodeId(1), NodeId(2));
+    let mut seen = VersionVector::new();
+    seen.observe(&r, 1);
+    let history = [
+        Operation::set_payload(&r, 1, 1, x, vec![7]),
+        Operation::delete(&r, 2, 2, x, Some(seen)),
+        Operation::insert(&r, 3, 3, NodeId::ROOT, y, vec![1]),
+        Operation::move_node(&r, 5, 5, x, y, vec![1]),
+    ];
+    let backend = MemoryBackend::replayed(&history);
+    // The late op revives X in replay. Its former placement under Y is now a cycle.
+    let late = Operation::move_node(&r, 4, 4, y, x, vec![1]);
+    let outcome = backend.append(std::slice::from_ref(&late));
+    backend.assert_matches_replay_of(&[history.to_vec(), vec![late]].concat());
+    assert_eq!(outcome.head_seq, 5);
+    assert_eq!(
+        outcome.changes.iter().filter(|change| change.node() == x).collect::<Vec<_>>(),
+        vec![&MaterializationChange::Delete {
+            node: x,
+            parent_before: Some(y),
+            source: None
+        }]
+    );
+}
+
+#[test]
+fn late_move_through_trash_matches_replay() {
+    let r = ReplicaId::new(b"trash");
+    let node = NodeId(1);
+    let history = vec![
+        Operation::insert(&r, 1, 1, NodeId::ROOT, node, vec![1]),
+        Operation::move_node(&r, 3, 3, node, NodeId::ROOT, vec![2]),
+    ];
+    // TRASH has a row in canonical replay even when no edge to it survives.
+    let late = Operation::move_node(&r, 2, 2, node, NodeId::TRASH, vec![]);
+    assert_late_append_matches_replay(history, late);
+}
+
+#[test]
+fn late_append_through_an_intermediate_parent_matches_replay() {
+    let local = ReplicaId::new(b"b");
+    let remote = ReplicaId::new(b"a");
+    let (p, q, t, x) = (NodeId(1), NodeId(2), NodeId(3), NodeId(4));
+    let history = vec![
+        Operation::insert(&local, 1, 1, NodeId::ROOT, p, vec![0x10]),
+        Operation::insert(&local, 2, 2, NodeId::ROOT, q, vec![0x20]),
+        Operation::insert(&local, 3, 3, NodeId::ROOT, t, vec![0x30]),
+        Operation::insert(&local, 4, 4, p, x, vec![0x10]),
+        Operation::move_node(&local, 6, 6, x, t, vec![0x10]),
+    ];
+    // Replays as X: P -> Q -> T, which coalesces to P -> T but still changes Q's row.
+    let late = Operation::move_node(&remote, 1, 5, x, q, vec![0x10]);
+    assert_late_append_matches_replay(history, late);
+}
+
+#[test]
+fn a_losing_edit_before_unrelated_inserts_keeps_them_silent() {
+    let r = ReplicaId::new(b"unchanged");
+    let (a, b) = (NodeId(1), NodeId(2));
+    let backend = MemoryBackend::replayed(&[
+        Operation::insert(&r, 1, 1, NodeId::ROOT, a, vec![1]),
+        Operation::insert(&r, 3, 3, NodeId::ROOT, b, vec![2]),
+        Operation::set_payload(&r, 4, 4, a, vec![4]),
+    ]);
+    let outcome = backend.append(&[Operation::set_payload(&r, 2, 2, a, vec![2])]);
+    assert!(outcome.changes.is_empty(), "{:?}", outcome.changes);
+}
+
+#[test]
+fn replay_stamps_a_changed_hidden_edge_without_exposing_a_hidden_node() {
+    let r = ReplicaId::new(b"hidden-move");
+    let (a, b) = (NodeId(1), NodeId(2));
+    let mut seen = VersionVector::new();
+    for counter in 1..=3 {
+        seen.observe(&r, counter);
+    }
+    let backend = MemoryBackend::replayed(&[
+        Operation::insert(&r, 1, 1, NodeId::ROOT, a, vec![1]),
+        Operation::insert(&r, 2, 2, NodeId::ROOT, b, vec![2]),
+        Operation::delete(&r, 4, 4, b, Some(seen)),
+    ]);
+    assert!(backend.nodes.borrow().tombstone(b).unwrap());
+    let outcome = backend.append(&[Operation::move_node(&r, 3, 3, b, a, vec![3])]);
+    assert!(backend.nodes.borrow().tombstone(b).unwrap());
+    assert_eq!(backend.nodes.borrow().parent(b).unwrap(), Some(a));
+    assert!(
+        matches!(outcome.changes.as_slice(),
+        [MaterializationChange::Delete { node, parent_before: Some(parent), .. }]
+        if *node == b && *parent == a),
+        "{:?}",
+        outcome.changes
+    );
+}
+
+#[test]
+fn replaying_an_unchanged_hidden_insert_does_not_show_the_node() {
+    let r = ReplicaId::new(b"hidden");
+    let (a, b) = (NodeId(1), NodeId(2));
+    let mut seen = VersionVector::new();
+    seen.observe(&r, 3);
+    let backend = MemoryBackend::replayed(&[
+        Operation::insert(&r, 1, 1, NodeId::ROOT, a, vec![1]),
+        Operation::insert(&r, 3, 3, NodeId::ROOT, b, vec![2]),
+        Operation::delete(&r, 4, 4, b, Some(seen)),
+        Operation::set_payload(&r, 5, 5, a, vec![5]),
+    ]);
+    assert!(backend.nodes.borrow().tombstone(b).unwrap());
+    let outcome = backend.append(&[Operation::set_payload(&r, 2, 2, a, vec![2])]);
+    assert!(outcome.changes.is_empty(), "{:?}", outcome.changes);
+}
