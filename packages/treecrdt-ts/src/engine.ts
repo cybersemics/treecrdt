@@ -334,8 +334,9 @@ export type LocalWriteOptions = {
    * no events. Recovery of earlier ops can emit events before authorization,
    * without the candidate's writeId.
    *
-   * SQLite clients release the savepoint before authorization. If a concurrent
-   * write changes the candidate, authorization runs again, up to four times.
+   * SQLite and PostgreSQL release transaction locks before authorization.
+   * A changed candidate is authorized again, up to four attempts. SQLite
+   * serializes authorizations per writer and PostgreSQL per client.
    */
   authSession?: LocalWriteAuthSession;
 };
