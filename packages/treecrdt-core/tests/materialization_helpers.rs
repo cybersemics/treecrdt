@@ -4,12 +4,12 @@ use treecrdt_core::NodeStore;
 use treecrdt_core::{
     apply_incremental_ops_with_delta, apply_persisted_remote_ops_with_delta,
     catch_up_materialized_state, materialize_persisted_remote_ops_with_delta,
-    try_shortcut_out_of_order_payload_noops, Lamport, LamportClock, LocalFinalizePlan,
-    LocalPlacement, MaterializationChange, MaterializationCursor, MaterializationHead,
-    MaterializationKey, MaterializationOutcome, MaterializationState, MemoryNodeStore,
-    MemoryPayloadStore, MemoryStorage, NodeId, NoopParentOpIndex, Operation, OperationId,
-    ParentOpIndex, PersistedRemoteStores, ReplicaId, Storage, TreeCrdt, TruncatingParentOpIndex,
-    VersionVector,
+    orchestrate_persisted_remote_append, try_shortcut_out_of_order_payload_noops, CatchUpResult,
+    IncrementalApplyResult, Lamport, LamportClock, LocalFinalizePlan, LocalPlacement,
+    MaterializationChange, MaterializationCursor, MaterializationHead, MaterializationKey,
+    MaterializationOutcome, MaterializationState, MemoryNodeStore, MemoryPayloadStore,
+    MemoryStorage, NodeId, NoopParentOpIndex, Operation, OperationId, ParentOpIndex,
+    PersistedRemoteStores, ReplicaId, Storage, TreeCrdt, TruncatingParentOpIndex, VersionVector,
 };
 
 #[derive(Default)]
@@ -885,4 +885,53 @@ fn catch_up_materialized_state_reports_rows_restored_by_replay_patch() {
         result.outcome.affected_nodes(),
         vec![NodeId::ROOT, parent, child],
     );
+}
+
+#[test]
+fn orchestrated_append_skips_catch_up_after_direct_rewind() {
+    let replica = ReplicaId::new(b"lazy");
+    let late = Operation::insert(&replica, 1, 1, NodeId::ROOT, NodeId(1), vec![0x10]);
+    let head = |seq| MaterializationHead {
+        at: MaterializationKey {
+            lamport: 2,
+            replica: replica.as_bytes().to_vec(),
+            counter: 2,
+        },
+        seq,
+    };
+    let rewound = CatchUpResult {
+        head: Some(head(2)),
+        outcome: MaterializationOutcome::empty(2),
+    };
+
+    let result = orchestrate_persisted_remote_append(
+        &MaterializationState {
+            head: Some(head(1)),
+            replay_from: None,
+        },
+        vec![late.clone()],
+        |_| Ok(None),
+        |_, _| -> Result<IncrementalApplyResult, &str> { Err("late op cannot apply in order") },
+        |_| Ok(()),
+        |_| Ok(()),
+        || {
+            Ok(MaterializationState {
+                head: Some(head(1)),
+                replay_from: Some(MaterializationKey {
+                    lamport: late.meta.lamport,
+                    replica: replica.as_bytes().to_vec(),
+                    counter: late.meta.id.counter,
+                }),
+            })
+        },
+        |_, inserted_op_ids: &std::collections::HashSet<OperationId>| {
+            assert!(inserted_op_ids.contains(&late.meta.id));
+            Ok(Some(rewound.clone()))
+        },
+        |_| Err("catch-up must not run after a successful direct rewind"),
+        |message| message,
+    )
+    .unwrap();
+
+    assert_eq!(result.outcome, rewound.outcome);
 }
