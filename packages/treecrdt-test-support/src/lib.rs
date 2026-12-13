@@ -171,6 +171,22 @@ pub fn out_of_order_append_catches_up_immediately_from_frontier<
     assert_eq!(harness.op_ref_counters_for_parent(NodeId::ROOT), vec![1, 2]);
 }
 
+pub fn replay_does_not_reorder_trash<H: MaterializationConformanceHarness>(harness: &H) {
+    let r = ReplicaId::new(b"trash-order");
+    let trashed = node(1);
+    harness.append_ops(&[Operation::move_node(
+        &r,
+        2,
+        2,
+        trashed,
+        NodeId::TRASH,
+        vec![],
+    )]);
+    let earlier = Operation::insert(&r, 1, 1, NodeId::ROOT, node(2), order_key_from_position(0));
+    let outcome = harness.append_ops_with_materialization_outcome(&[earlier]);
+    assert_eq!(changed_nodes(&outcome), vec![NodeId::ROOT, node(2)]);
+}
+
 pub fn out_of_order_losing_payload_updates_references_silently<
     H: MaterializationConformanceHarness,
 >(

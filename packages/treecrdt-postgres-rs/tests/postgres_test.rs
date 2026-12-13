@@ -209,6 +209,14 @@ fn postgres_backend_out_of_order_append_catches_up_immediately_from_frontier() {
 }
 
 #[test]
+fn postgres_backend_replay_does_not_reorder_trash() {
+    let Some(harness) = setup_conformance_harness() else {
+        return;
+    };
+    materialization_conformance::replay_does_not_reorder_trash(&harness);
+}
+
+#[test]
 fn postgres_backend_out_of_order_losing_payload_updates_references_silently() {
     let Some(harness) = setup_conformance_harness() else {
         return;

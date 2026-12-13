@@ -956,8 +956,11 @@ where
         let final_parent = final_nodes.parent(*node)?;
         let final_tombstone = final_nodes.tombstone(*node)?;
         let order_key = final_nodes.order_key(*node)?;
-        let edge_changed =
-            previous_parent != final_parent || (existed && nodes.order_key(*node)? != order_key);
+        // TRASH is unordered. SQL stores NULL while replay retains the operation's key.
+        let edge_changed = previous_parent != final_parent
+            || (existed
+                && final_parent != Some(NodeId::TRASH)
+                && nodes.order_key(*node)? != order_key);
         let writer = rebuilt.crdt.payload_last_writer(*node)?;
         let payload = rebuilt.crdt.payload(*node)?;
         let payload_changed = payloads.last_writer(*node)? != writer;

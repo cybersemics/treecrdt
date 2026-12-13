@@ -742,6 +742,12 @@ fn remote_append_out_of_order_catches_up_immediately_from_frontier() {
 }
 
 #[test]
+fn remote_append_replay_does_not_reorder_trash() {
+    let harness = setup_conformance_harness();
+    materialization_conformance::replay_does_not_reorder_trash(&harness);
+}
+
+#[test]
 fn remote_append_out_of_order_losing_payload_updates_references_silently() {
     let harness = setup_conformance_harness();
     materialization_conformance::out_of_order_losing_payload_updates_references_silently(&harness);
