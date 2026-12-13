@@ -1346,3 +1346,81 @@ fn late_payload_before_a_move_keeps_parent_references_in_canonical_order() {
     };
     assert_eq!(refs(&backend), refs(&canonical));
 }
+
+struct XorShift(u64);
+
+impl XorShift {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+
+    fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+        items[self.below(items.len())]
+    }
+}
+
+/// Replicas edit concurrently, including self-moves and cycle-closing moves, and sync in shuffled
+/// batches. After every sync, the receiving backend must match a canonical replay of its ops.
+#[test]
+fn random_out_of_order_appends_match_replay() {
+    finishes_within_deadline(|| {
+        for seed in 1..=64 {
+            random_sync_walk(seed, 40);
+        }
+    });
+}
+
+fn random_sync_walk(seed: u64, steps: usize) {
+    let mut rng = XorShift(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let replicas = [b"a", b"b", b"c"].map(ReplicaId::new);
+    let mut engines = replicas.clone().map(|replica| {
+        TreeCrdt::new(replica, MemoryStorage::default(), LamportClock::default()).unwrap()
+    });
+    let backends = replicas.clone().map(|_| MemoryBackend::new());
+    let mut logs: [Vec<Operation>; 3] = Default::default();
+    let mut next_node = 1;
+
+    for _ in 0..steps {
+        let at = rng.below(replicas.len());
+        let live: Vec<_> = engines[at].nodes().unwrap().into_iter().map(|(node, _)| node).collect();
+        let parents: Vec<_> = std::iter::once(NodeId::ROOT).chain(live.iter().copied()).collect();
+        let byte = rng.below(4) as u8;
+        let engine = &mut engines[at];
+        let op = match rng.below(9) {
+            0 | 1 => {
+                next_node += 1;
+                let payload = (byte > 1).then(|| vec![byte]);
+                let parent = rng.pick(&parents);
+                engine.local_insert(parent, NodeId(next_node), LocalPlacement::Last, payload)
+            }
+            2 | 3 => {
+                let to = (at + 1 + rng.below(replicas.len() - 1)) % replicas.len();
+                let known: HashSet<_> = logs[to].iter().map(|op| op.meta.id.clone()).collect();
+                let mut missing: Vec<_> =
+                    logs[at].iter().filter(|op| !known.contains(&op.meta.id)).cloned().collect();
+                for i in (1..missing.len()).rev() {
+                    missing.swap(i, rng.below(i + 1));
+                }
+                let split = rng.below(missing.len() + 1);
+                for batch in [&missing[..split], &missing[split..]] {
+                    engines[to].apply_remote_batch(batch.to_vec()).unwrap();
+                    backends[to].append(batch);
+                    logs[to].extend_from_slice(batch);
+                    backends[to].assert_matches_replay_of(&logs[to]);
+                }
+                continue;
+            }
+            _ if live.is_empty() => continue,
+            // The new parent may be the node itself or one of its descendants.
+            4 | 5 => engine.local_move(rng.pick(&live), rng.pick(&parents), LocalPlacement::First),
+            6 | 7 => engine.local_payload(rng.pick(&live), (byte > 0).then(|| vec![byte])),
+            _ => engine.local_delete(rng.pick(&live)),
+        };
+        let (op, _) = op.unwrap();
+        backends[at].append(std::slice::from_ref(&op));
+        logs[at].push(op);
+    }
+}
