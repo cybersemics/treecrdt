@@ -287,6 +287,20 @@ pub(crate) fn coalesce_materialization_changes(
         let mut payload_reported = false;
         // Visibility events follow structural events, so they refer to the final edge.
         let final_parent = folded.structure.as_ref().map(|change| change.final_parent);
+        // A brief revival inside a batch must not leave a listener with a visible
+        // placement. A changed hidden edge still needs a stamp for changedSince.
+        if let Some(change) = &folded.visibility {
+            if !change.visible_before && !change.visible_after {
+                if let Some(parent) = final_parent {
+                    visibility.push(MaterializationChange::Delete {
+                        node,
+                        parent_before: Some(parent),
+                        source: change.source.clone(),
+                    });
+                }
+                continue;
+            }
+        }
         if let Some(change) = folded.structure {
             if change.inserted {
                 payload_reported = true;

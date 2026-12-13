@@ -1,7 +1,10 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
-use crate::affected::{affected_parents, coalesce_materialization_changes};
+use crate::affected::{
+    affected_parents, coalesce_materialization_changes,
+    materialization_change_from_tombstone_delta, TombstoneDelta,
+};
 use crate::ops::{cmp_op_key, cmp_ops, Operation, OperationKind};
 use crate::traits::{
     Clock, ExactNodeStore, ExactPayloadStore, LamportClock, MemoryNodeStore, MemoryPayloadStore,
@@ -894,6 +897,7 @@ where
     index.truncate_from(truncate_from)?;
 
     let mut patch_changes = Vec::new();
+    let mut flipped = Vec::new();
 
     for node in affected_nodes {
         let final_nodes = rebuilt.crdt.node_store();
@@ -979,6 +983,7 @@ where
         }
         if previous_tombstone != final_tombstone {
             nodes.set_tombstone(*node, final_tombstone)?;
+            flipped.push(*node);
         }
 
         // These are exact setters on purpose: the backend may already contain newer-looking merged
@@ -1002,6 +1007,35 @@ where
             } else {
                 payloads.clear_payload(*node)?;
             }
+        }
+    }
+
+    // Descendants outside the replay suffix can inherit a visibility change.
+    // Already patched children have their final flag and need no second visit.
+    let final_nodes = rebuilt.crdt.node_store();
+    while let Some(parent) = flipped.pop() {
+        for node in final_nodes.children(parent)? {
+            let previous = nodes.tombstone(node)?;
+            let tombstoned = final_nodes.tombstone(node)?;
+            if previous == tombstoned {
+                continue;
+            }
+            nodes.set_tombstone(node, tombstoned)?;
+            patch_changes.extend(materialization_change_from_tombstone_delta(
+                TombstoneDelta {
+                    node,
+                    parent: Some(parent),
+                    previous,
+                    tombstoned,
+                    payload_after: if tombstoned {
+                        None
+                    } else {
+                        rebuilt.crdt.payload(node)?
+                    },
+                },
+                None,
+            ));
+            flipped.push(node);
         }
     }
 

@@ -205,3 +205,47 @@ test.each([
     tree.free();
   }
 });
+
+test('hides descendants after a late insert and restores their stored payload', async () => {
+  const child = '2'.padStart(32, '0');
+  const bytes = nodeIdToBytes16(child);
+  const knownState = encodeVersionVector({ entries: [{ replica, frontier: 2n, ranges: [] }] });
+  await adapter.appendOps!(
+    [
+      insert,
+      {
+        meta: { id: { replica, counter: 3 }, lamport: 3, knownState },
+        kind: { type: 'delete', node },
+      },
+    ],
+    nodeIdToBytes16,
+    replicaIdToBytes,
+  );
+  const payload = Uint8Array.of(42);
+  await adapter.appendOp(
+    {
+      meta: { id: { replica, counter: 2 }, lamport: 2 },
+      kind: { ...insert.kind, parent: node, node: child, payload },
+    },
+    nodeIdToBytes16,
+    replicaIdToBytes,
+  );
+  expect(await adapter.treeExists(bytes)).toBe(false);
+  expect(await adapter.treeParent(bytes)).toBeNull();
+  expect(await adapter.treePayload(bytes)).toBeNull();
+  expect(await adapter.treeNodeCount()).toBe(0);
+  expect(await adapter.treeChildren(nodeIdToBytes16(node), null, null)).toEqual([]);
+  expect(await adapter.treeDump()).toContainEqual(
+    expect.objectContaining({ node: Array.from(bytes), tombstone: true }),
+  );
+  await adapter.appendOp(
+    {
+      meta: { id: { replica, counter: 4 }, lamport: 4 },
+      kind: { type: 'payload', node, payload: Uint8Array.of(1) },
+    },
+    nodeIdToBytes16,
+    replicaIdToBytes,
+  );
+  expect(await adapter.treePayload(bytes)).toEqual(payload);
+  expect(await adapter.treeParent(bytes)).toEqual(nodeIdToBytes16(node));
+});

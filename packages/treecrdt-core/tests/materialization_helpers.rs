@@ -1510,6 +1510,33 @@ fn replay_stamps_a_changed_hidden_edge_without_exposing_a_hidden_node() {
 }
 
 #[test]
+fn replay_under_a_deleted_ancestor_does_not_restamp_an_unchanged_child() {
+    let r = ReplicaId::new(b"hidden-child");
+    let (a, b, c) = (NodeId(1), NodeId(2), NodeId(3));
+    let mut seen = VersionVector::new();
+    for counter in 1..=3 {
+        seen.observe(&r, counter);
+    }
+    let backend = MemoryBackend::replayed(&[
+        Operation::insert(&r, 1, 1, NodeId::ROOT, a, vec![1]),
+        Operation::insert(&r, 2, 2, a, b, vec![2]),
+        Operation::delete(&r, 4, 4, a, Some(seen)),
+    ]);
+    assert!(backend.nodes.borrow().tombstone(b).unwrap());
+    let outcome = backend.append(&[Operation::insert(&r, 3, 3, b, c, vec![3])]);
+    assert!(backend.nodes.borrow().tombstone(b).unwrap());
+    assert!(backend.nodes.borrow().tombstone(c).unwrap());
+    assert!(
+        matches!(outcome.changes.as_slice(),
+        [MaterializationChange::Insert { node: inserted, .. },
+         MaterializationChange::Delete { node: hidden, .. }]
+        if *inserted == c && *hidden == c),
+        "{:?}",
+        outcome.changes
+    );
+}
+
+#[test]
 fn replaying_an_unchanged_hidden_insert_does_not_show_the_node() {
     let r = ReplicaId::new(b"hidden");
     let (a, b) = (NodeId(1), NodeId(2));
