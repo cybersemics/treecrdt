@@ -428,7 +428,7 @@ pub(super) fn append_ops_impl(
             inserted_ops.push(operation);
         }
     }
-    let apply_result = orchestrate_persisted_remote_append(
+    let apply_result = match orchestrate_persisted_remote_append(
         &meta,
         inserted_ops,
         {
@@ -475,7 +475,13 @@ pub(super) fn append_ops_impl(
             .map_err(|_| SQLITE_ERROR as c_int)
         },
         |_| SQLITE_ERROR as c_int,
-    )?;
+    ) {
+        Ok(result) => result,
+        Err(rc) => {
+            sqlite_exec(db, rollback.as_ptr(), None, null_mut(), null_mut());
+            return Err(rc);
+        }
+    };
     if let Err(rc) = record_changed_nodes(db, &apply_result.outcome) {
         sqlite_exec(db, rollback.as_ptr(), None, null_mut(), null_mut());
         return Err(rc);

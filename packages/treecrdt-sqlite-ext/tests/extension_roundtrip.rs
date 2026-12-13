@@ -704,6 +704,13 @@ fn remote_append_out_of_order_delete_suffix_falls_back_and_restores_parent() {
 
 #[test]
 fn remote_failed_immediate_catch_up_rolls_back_inserted_ops_and_meta() {
+    // ABORT rolls back just the failing statement, leaving savepoint cleanup to the extension.
+    for action in ["ROLLBACK", "ABORT"] {
+        assert_catch_up_rollback(action);
+    }
+}
+
+fn assert_catch_up_rollback(action: &str) {
     let conn = setup_conn();
 
     let replica = ReplicaId::new(b"rollback");
@@ -725,23 +732,25 @@ fn remote_failed_immediate_catch_up_rolls_back_inserted_ops_and_meta() {
     );
 
     append_ops(&conn, &json_ops(&[second]));
-    conn.execute_batch(
+    conn.execute_batch(&format!(
         "CREATE TRIGGER fail_tree_nodes_insert \
          BEFORE INSERT ON tree_nodes \
          BEGIN \
-           SELECT RAISE(ROLLBACK, 'forced catch-up failure'); \
+           SELECT RAISE({action}, 'forced catch-up failure'); \
          END;",
-    )
+    ))
     .unwrap();
 
+    let retry = json_ops(&[first]);
     let mut encoded = Vec::new();
-    ciborium::ser::into_writer(&json_ops(&[first]), &mut encoded).unwrap();
+    ciborium::ser::into_writer(&retry, &mut encoded).unwrap();
     let append_result: rusqlite::Result<String> = conn.query_row(
         "SELECT treecrdt_append_ops(?1)",
         rusqlite::params![encoded],
         |row| row.get(0),
     );
     assert!(append_result.is_err());
+    assert!(conn.is_autocommit(), "open savepoint after {action}");
 
     let (_, _, _, head_seq) = read_tree_meta(&conn);
     let op_count: i64 = conn.query_row("SELECT COUNT(*) FROM ops", [], |row| row.get(0)).unwrap();
@@ -753,6 +762,10 @@ fn remote_failed_immediate_catch_up_rolls_back_inserted_ops_and_meta() {
         visible_children(&conn, &node_bytes(0)),
         vec![node_bytes_from_id(materialization_conformance::node(2))]
     );
+
+    conn.execute_batch("DROP TRIGGER fail_tree_nodes_insert").unwrap();
+    let (outcome, count) = append_ops(&conn, &retry);
+    assert_eq!((outcome.head_seq, count), (2, 2));
 }
 
 #[test]
