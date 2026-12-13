@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  appendSqliteChunks,
   createTreecrdtSqliteAdapter,
   createTreecrdtSqliteChangedSince,
   createTreecrdtSqliteMaterializationCursors,
@@ -148,8 +149,9 @@ export function createTreecrdtClient(
 > {
   const runner = createRunner(db);
   const materialized = createMaterializationDispatcher();
+  const { maxBulkOps } = opts;
   const adapter = createTreecrdtSqliteAdapter(runner, {
-    maxBulkOps: opts.maxBulkOps,
+    maxBulkOps,
     onMaterialized: materialized.emitEvent,
   });
   const docId = opts.docId ?? 'treecrdt';
@@ -250,10 +252,13 @@ export function createTreecrdtClient(
         const outcome = await adapter.appendOp(op, nodeIdToBytes16, encodeReplica);
         materialized.emitOutcome(outcome, writeOpts?.writeId);
       },
-      appendMany: async (ops, writeOpts?: WriteOptions) => {
-        const outcome = await adapter.appendOps!(ops, nodeIdToBytes16, encodeReplica);
-        materialized.emitOutcome(outcome, writeOpts?.writeId);
-      },
+      appendMany: (ops, writeOpts?: WriteOptions) =>
+        appendSqliteChunks(
+          ops,
+          (chunk) => adapter.appendOps!(chunk, nodeIdToBytes16, encodeReplica),
+          (outcome) => materialized.emitOutcome(outcome, writeOpts?.writeId),
+          maxBulkOps,
+        ),
       all: () => opsSinceImpl(0),
       since: opsSinceImpl,
       children: async (parent) => opsByOpRefsImpl(await opRefsChildrenImpl(parent)),
