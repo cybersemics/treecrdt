@@ -1,18 +1,23 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::rc::Rc;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::Duration;
 use treecrdt_core::NodeStore;
 use treecrdt_core::{
     apply_incremental_ops_with_delta, apply_persisted_remote_ops_with_delta,
     catch_up_materialized_state, materialize_persisted_remote_ops_with_delta,
-    orchestrate_persisted_remote_append, try_shortcut_out_of_order_payload_noops, CatchUpResult,
+    orchestrate_persisted_remote_append, try_direct_rewind_catch_up_materialized_state,
+    try_shortcut_out_of_order_payload_noops, CatchUpResult, ExactPayloadStore,
     IncrementalApplyResult, Lamport, LamportClock, LocalFinalizePlan, LocalPlacement,
     MaterializationChange, MaterializationCursor, MaterializationHead, MaterializationKey,
     MaterializationOutcome, MaterializationState, MemoryNodeStore, MemoryPayloadStore,
-    MemoryStorage, NodeId, NoopParentOpIndex, Operation, OperationId, ParentOpIndex,
+    MemoryStorage, NodeId, NoopParentOpIndex, Operation, OperationId, ParentOpIndex, PayloadStore,
     PersistedRemoteStores, ReplicaId, Storage, TreeCrdt, TruncatingParentOpIndex, VersionVector,
 };
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct RecordingIndex {
     records: Vec<(NodeId, OperationId, u64)>,
 }
@@ -924,7 +929,7 @@ fn orchestrated_append_skips_catch_up_after_direct_rewind() {
                 }),
             })
         },
-        |_, inserted_op_ids: &std::collections::HashSet<OperationId>| {
+        |_, inserted_op_ids: &HashSet<OperationId>| {
             assert!(inserted_op_ids.contains(&late.meta.id));
             Ok(Some(rewound.clone()))
         },
@@ -934,4 +939,261 @@ fn orchestrated_append_skips_catch_up_after_direct_rewind() {
     .unwrap();
 
     assert_eq!(result.outcome, rewound.outcome);
+}
+
+/// Payload writes go straight through, as in the SQL payload stores; core has no payload flush.
+struct SharedPayloads<'a>(&'a RefCell<MemoryPayloadStore>);
+
+impl PayloadStore for SharedPayloads<'_> {
+    fn reset(&mut self) -> treecrdt_core::Result<()> {
+        self.0.borrow_mut().reset()
+    }
+
+    fn payload(&self, node: NodeId) -> treecrdt_core::Result<Option<Vec<u8>>> {
+        self.0.borrow().payload(node)
+    }
+
+    fn last_writer(&self, node: NodeId) -> treecrdt_core::Result<Option<(Lamport, OperationId)>> {
+        self.0.borrow().last_writer(node)
+    }
+
+    fn set_payload(
+        &mut self,
+        node: NodeId,
+        payload: Option<Vec<u8>>,
+        writer: (Lamport, OperationId),
+    ) -> treecrdt_core::Result<()> {
+        self.0.borrow_mut().set_payload(node, payload, writer)
+    }
+}
+
+impl ExactPayloadStore for SharedPayloads<'_> {
+    fn clear_payload(&mut self, node: NodeId) -> treecrdt_core::Result<()> {
+        self.0.borrow_mut().clear_payload(node)
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct MaterializedRow {
+    node: NodeId,
+    parent: Option<NodeId>,
+    order_key: Option<Vec<u8>>,
+    tombstone: bool,
+    last_change: VersionVector,
+    deleted_at: Option<VersionVector>,
+    payload: Option<Vec<u8>>,
+    payload_writer: Option<(Lamport, OperationId)>,
+}
+
+/// In-memory adapter: an op log plus materialized rows, appended through the same orchestration
+/// as the SQLite and Postgres adapters.
+struct MemoryBackend {
+    log: RefCell<MemoryStorage>,
+    nodes: RefCell<MemoryNodeStore>,
+    payloads: RefCell<MemoryPayloadStore>,
+    index: RefCell<RecordingIndex>,
+    meta: RefCell<MaterializationState>,
+}
+
+impl MemoryBackend {
+    fn new() -> Self {
+        Self {
+            log: RefCell::default(),
+            nodes: RefCell::default(),
+            payloads: RefCell::default(),
+            index: RefCell::default(),
+            meta: RefCell::new(MaterializationState {
+                head: None,
+                replay_from: None,
+            }),
+        }
+    }
+
+    fn replayed(ops: &[Operation]) -> Self {
+        let backend = Self::new();
+        backend.append(ops);
+        backend
+    }
+
+    fn append(&self, ops: &[Operation]) -> MaterializationOutcome {
+        let inserted: Vec<_> = ops
+            .iter()
+            .filter(|op| self.log.borrow_mut().apply((*op).clone()).unwrap())
+            .cloned()
+            .collect();
+        let stores = || PersistedRemoteStores {
+            replica_id: ReplicaId::new(b"memory-backend"),
+            clock: LamportClock::default(),
+            nodes: self.nodes.borrow().clone(),
+            payloads: SharedPayloads(&self.payloads),
+            index: self.index.borrow().clone(),
+        };
+        let flush_nodes = |nodes: &mut MemoryNodeStore| {
+            *self.nodes.borrow_mut() = nodes.clone();
+            Ok(())
+        };
+        let flush_index = |index: &mut RecordingIndex| {
+            *self.index.borrow_mut() = index.clone();
+            Ok(())
+        };
+        let log_copy = || {
+            let mut copy = MemoryStorage::default();
+            for op in self.log.borrow().load_since(0).unwrap() {
+                copy.apply(op).unwrap();
+            }
+            copy
+        };
+        let meta = self.meta.borrow().clone();
+        orchestrate_persisted_remote_append(
+            &meta,
+            inserted,
+            |node| self.payloads.borrow().last_writer(node),
+            |meta, ops| {
+                materialize_persisted_remote_ops_with_delta(
+                    stores(),
+                    &meta,
+                    ops,
+                    |_, _| Ok(()),
+                    flush_nodes,
+                    flush_index,
+                )
+            },
+            |head| {
+                *self.meta.borrow_mut() = MaterializationState {
+                    head: Some(head.clone()),
+                    replay_from: None,
+                };
+                Ok(())
+            },
+            |frontier| {
+                self.meta.borrow_mut().replay_from = Some(frontier.clone());
+                Ok(())
+            },
+            || Ok(self.meta.borrow().clone()),
+            |meta, inserted_op_ids| {
+                try_direct_rewind_catch_up_materialized_state(
+                    &*self.log.borrow(),
+                    inserted_op_ids,
+                    stores(),
+                    &meta,
+                    flush_nodes,
+                    flush_index,
+                )
+            },
+            |meta| {
+                catch_up_materialized_state(log_copy(), stores(), &meta, flush_nodes, flush_index)
+            },
+            |message| treecrdt_core::Error::Storage(message.into()),
+        )
+        .unwrap()
+        .outcome
+    }
+
+    fn rows(&self) -> Vec<MaterializedRow> {
+        let nodes = self.nodes.borrow();
+        let payloads = self.payloads.borrow();
+        let mut ids = nodes.all_nodes().unwrap();
+        ids.sort();
+        ids.into_iter()
+            .map(|node| MaterializedRow {
+                node,
+                parent: nodes.parent(node).unwrap(),
+                order_key: nodes.order_key(node).unwrap(),
+                tombstone: nodes.tombstone(node).unwrap(),
+                last_change: nodes.last_change(node).unwrap(),
+                deleted_at: nodes.deleted_at(node).unwrap(),
+                payload: payloads.payload(node).unwrap(),
+                payload_writer: payloads.last_writer(node).unwrap(),
+            })
+            .collect()
+    }
+
+    fn assert_matches_replay_of(&self, ops: &[Operation]) {
+        let canonical = Self::replayed(ops);
+        assert_eq!(self.rows(), canonical.rows());
+        assert_eq!(*self.meta.borrow(), *canonical.meta.borrow());
+    }
+}
+
+/// A native loop blocks the test thread, so run append scenarios on a worker with a deadline.
+fn finishes_within_deadline(scenario: impl FnOnce() + Send + 'static) {
+    const DEADLINE: Duration = Duration::from_secs(30);
+    let (done, finished) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        scenario();
+        let _ = done.send(());
+    });
+    assert!(
+        !matches!(
+            finished.recv_timeout(DEADLINE),
+            Err(RecvTimeoutError::Timeout)
+        ),
+        "append did not finish within {DEADLINE:?}"
+    );
+    if let Err(panic) = worker.join() {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+fn assert_late_append_matches_replay(history: Vec<Operation>, late: Operation) {
+    finishes_within_deadline(move || {
+        let backend = MemoryBackend::replayed(&history);
+        backend.append(std::slice::from_ref(&late));
+        backend.assert_matches_replay_of(&[history, vec![late]].concat());
+    });
+}
+
+#[test]
+fn late_append_after_rejected_self_move_matches_replay() {
+    let local = ReplicaId::new(b"b");
+    let remote = ReplicaId::new(b"a");
+    let (node, child, late_node) = (NodeId(1), NodeId(2), NodeId(3));
+    let history = vec![
+        Operation::insert(&local, 1, 1, NodeId::ROOT, node, vec![0x10]),
+        // Rejected: a node cannot be its own parent.
+        Operation::move_node(&local, 2, 2, node, node, vec![0x10]),
+        Operation::insert(&local, 3, 3, node, child, vec![0x10]),
+        Operation::move_node(&local, 4, 4, node, NodeId::ROOT, vec![0x20]),
+    ];
+    // Sorts before the child insert, so the later ops on `node` and `child` replay after it.
+    let late = Operation::insert(&remote, 1, 3, NodeId::ROOT, late_node, vec![0x30]);
+    assert_late_append_matches_replay(history, late);
+}
+
+#[test]
+fn late_append_after_cycle_rejected_move_matches_replay() {
+    let local = ReplicaId::new(b"b");
+    let concurrent = ReplicaId::new(b"c");
+    let remote = ReplicaId::new(b"a");
+    let (a, b, late_node) = (NodeId(1), NodeId(2), NodeId(3));
+    let history = vec![
+        Operation::insert(&local, 1, 1, NodeId::ROOT, a, vec![0x10]),
+        Operation::insert(&local, 2, 2, NodeId::ROOT, b, vec![0x20]),
+        Operation::move_node(&local, 3, 3, a, b, vec![0x10]),
+        // Sorts after A -> B, so B -> A would close a cycle and is rejected.
+        Operation::move_node(&concurrent, 1, 3, b, a, vec![0x10]),
+        Operation::move_node(&local, 4, 4, b, NodeId::ROOT, vec![0x30]),
+    ];
+    let late = Operation::insert(&remote, 1, 4, a, late_node, vec![0x10]);
+    assert_late_append_matches_replay(history, late);
+}
+
+#[test]
+fn late_append_after_rejected_move_whose_cycle_was_undone_matches_replay() {
+    let local = ReplicaId::new(b"b");
+    let remote = ReplicaId::new(b"a");
+    let (a, b, c) = (NodeId(1), NodeId(2), NodeId(3));
+    let history = vec![
+        Operation::insert(&local, 1, 1, NodeId::ROOT, a, vec![0x10]),
+        Operation::insert(&local, 2, 2, a, b, vec![0x10]),
+        Operation::insert(&local, 3, 3, NodeId::ROOT, c, vec![0x20]),
+        // Rejected: B is A's child.
+        Operation::move_node(&local, 4, 4, a, b, vec![0x10]),
+        // Once B is back under the root, the rejected move no longer looks like a cycle.
+        Operation::move_node(&local, 5, 5, b, NodeId::ROOT, vec![0x30]),
+        Operation::move_node(&local, 7, 7, a, c, vec![0x10]),
+    ];
+    // Places C under A, which turns the later A -> C move into a rejected cycle.
+    let late = Operation::move_node(&remote, 1, 6, c, a, vec![0x10]);
+    assert_late_append_matches_replay(history, late);
 }
