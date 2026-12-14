@@ -1,5 +1,12 @@
 # @treecrdt/sync-protocol
 
+## 0.2.6
+
+### Patch Changes
+
+- Updated dependencies [22ff1ed]
+  - @treecrdt/interface@0.8.1
+
 ## 0.2.5
 
 ### Patch Changes

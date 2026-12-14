@@ -1,5 +1,15 @@
 # @treecrdt/wa-sqlite
 
+## 1.5.1
+
+### Patch Changes
+
+- 22ff1ed: SQLite clients now report each committed chunk of `ops.appendMany` with its original write ID. If a chunk fails, the call rejects with the original error without retrying or sending the remaining chunks.
+- 56a4406: Preserve zero-length SQLite payloads and order keys on write, read, restore and replay. A payload containing zero bytes remains distinct from a clear.
+- c10c7dd: Roll back a failed SQLite append even when only the failing statement aborted. The next write can retry on the same connection.
+- Updated dependencies [22ff1ed]
+  - @treecrdt/interface@0.8.1
+
 ## 1.5.0
 
 ### Minor Changes
