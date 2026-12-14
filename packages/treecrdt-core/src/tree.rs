@@ -547,11 +547,23 @@ where
         parents: Vec<NodeId>,
     ) -> Result<Vec<TombstoneDelta>> {
         let node = op.kind.node();
-        let top_down = match op.kind {
+        let mut top_down = match op.kind {
             // A delete isn't a change to the subtree, so no ancestor can be hidden or shown by it.
             OperationKind::Delete { .. } | OperationKind::Tombstone { .. } => vec![node],
             _ => self.refresh_order(parents.into_iter().chain([node]))?,
         };
+
+        // A node can move into or out of a hidden branch even when both parents
+        // keep their visibility. With no deletes on either path, both paths are visible.
+        if !top_down.is_empty()
+            && matches!(
+                op.kind,
+                OperationKind::Insert { .. } | OperationKind::Move { .. }
+            )
+            && !top_down.contains(&node)
+        {
+            top_down.push(node);
+        }
 
         let mut changed: Vec<TombstoneDelta> = Vec::new();
         for node in top_down {
@@ -563,8 +575,8 @@ where
         Ok(changed)
     }
 
-    /// Visit each starting node and its ancestors with their own deletes, ancestors first.
-    /// Other ancestors inherit visibility and are refreshed when their parent changes.
+    /// Collect nodes with their own deletes on the affected paths, ancestors first.
+    /// Other nodes inherit visibility when their parent changes.
     fn refresh_order(&self, starts: impl Iterator<Item = NodeId>) -> Result<Vec<NodeId>> {
         let mut visited: HashSet<NodeId> = HashSet::new();
         let mut top_down: Vec<NodeId> = Vec::new();
@@ -579,7 +591,7 @@ where
                 else {
                     break;
                 };
-                if node == start || has_deleted_at {
+                if has_deleted_at {
                     chain.push(node);
                 }
                 current = parent;
@@ -677,20 +689,21 @@ where
     }
 
     pub fn children(&self, parent: NodeId) -> Result<Vec<NodeId>> {
-        if self.is_tombstoned(parent)? {
-            return Ok(Vec::new());
-        }
         self.filtered_children(parent, false)
     }
 
     // An edit under a hidden parent can restore it. Preserve its children's order
     // while still excluding children deleted in their own right.
     fn placement_children(&self, parent: NodeId) -> Result<Vec<NodeId>> {
-        self.filtered_children(parent, self.is_tombstoned(parent)?)
+        self.filtered_children(parent, true)
     }
 
-    fn filtered_children(&self, parent: NodeId, parent_hidden: bool) -> Result<Vec<NodeId>> {
+    fn filtered_children(&self, parent: NodeId, for_placement: bool) -> Result<Vec<NodeId>> {
         if !self.nodes.exists(parent)? {
+            return Ok(Vec::new());
+        }
+        let parent_hidden = self.nodes.tombstone(parent)?;
+        if parent_hidden && !for_placement {
             return Ok(Vec::new());
         }
         let children = self.nodes.children(parent)?;
@@ -737,6 +750,10 @@ where
         let Some(deleted_vv) = self.nodes.deleted_at(node)? else {
             return Ok(false);
         };
+        // If the delete missed a structural change here, it cannot cover the subtree.
+        if !deleted_vv.is_aware_of(&self.nodes.last_change(node)?) {
+            return Ok(false);
+        }
         let subtree_vv = self.subtree_version_vector(node)?;
         Ok(deleted_vv.is_aware_of(&subtree_vv))
     }
