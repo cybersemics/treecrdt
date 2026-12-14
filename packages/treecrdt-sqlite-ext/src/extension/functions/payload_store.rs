@@ -63,17 +63,7 @@ impl treecrdt_core::PayloadStore for SqlitePayloadStore {
 
             let step_rc = sqlite_step(stmt);
             let payload = if step_rc == SQLITE_ROW as c_int {
-                if sqlite_column_type(stmt, 0) == SQLITE_NULL as c_int {
-                    None
-                } else {
-                    let ptr = sqlite_column_blob(stmt, 0) as *const u8;
-                    let len = sqlite_column_bytes(stmt, 0) as usize;
-                    if ptr.is_null() {
-                        None
-                    } else {
-                        Some(slice::from_raw_parts(ptr, len).to_vec())
-                    }
-                }
+                column_blob(stmt, 0).map_err(|rc| sqlite_rc_error(rc, "read payload failed"))?
             } else if step_rc == SQLITE_DONE as c_int {
                 None
             } else {

@@ -16,7 +16,7 @@ pub trait MaterializationConformanceHarness {
     fn force_replay_from_start(&self);
     fn ensure_materialized(&self);
     fn op_ref_counters_for_parent(&self, parent: NodeId) -> Vec<u64>;
-    fn op_kinds_for_parent(&self, parent: NodeId) -> Vec<String>;
+    fn assert_parent_ops_include(&self, parent: NodeId, expected: &[Operation]);
 }
 
 fn changed_nodes(outcome: &MaterializationOutcome) -> Vec<NodeId> {
@@ -76,7 +76,7 @@ pub fn representative_remote_batch(
             Operation::insert(replica, 2, 2, NodeId::ROOT, p2, order_key_from_position(1)),
             Operation::insert(replica, 3, 3, p1, child, order_key_from_position(0)),
             Operation::set_payload(replica, 4, 4, child, vec![7]),
-            Operation::move_node(replica, 5, 5, child, p2, order_key_from_position(0)),
+            Operation::move_node(replica, 5, 5, child, p2, []),
             Operation::set_payload(replica, 6, 6, child, vec![8]),
         ],
     )
@@ -126,9 +126,35 @@ pub fn representative_remote_batch_matches_shape<H: MaterializationConformanceHa
     assert_eq!(harness.visible_children(p2), vec![child]);
     assert_eq!(harness.payload(child), Some(vec![8]));
 
-    let kinds = harness.op_kinds_for_parent(p2);
-    assert!(kinds.iter().any(|kind| kind == "move"));
-    assert!(kinds.iter().any(|kind| kind == "payload"));
+    // Read back the move (including its empty order key) and the final payload.
+    harness.assert_parent_ops_include(p2, &ops[4..]);
+}
+
+pub fn replay_preserves_empty_payload_on_intermediate_parent<
+    H: MaterializationConformanceHarness,
+>(
+    harness: &H,
+) {
+    let replica = ReplicaId::new(b"empty");
+    let [start, middle, end, child] = [1, 2, 3, 4].map(node);
+    harness.append_ops(&[
+        Operation::set_payload(&replica, 1, 1, middle, [42]),
+        Operation::insert(&replica, 2, 2, NodeId::ROOT, start, [1]),
+        Operation::insert_with_payload(&replica, 3, 3, NodeId::ROOT, middle, [2], []),
+        Operation::insert(&replica, 4, 4, NodeId::ROOT, end, [3]),
+        Operation::insert(&replica, 5, 5, start, child, [1]),
+        Operation::move_node(&replica, 7, 7, child, end, [1]),
+    ]);
+
+    // Replaying the late move through the middle parent must not bring back [42].
+    harness.append_ops(&[Operation::move_node(&replica, 6, 6, child, middle, [1])]);
+    assert_eq!(harness.payload(middle), Some(vec![]));
+
+    // The new parent's index must point to the empty insert (3) as the winning write.
+    harness.append_ops(&[Operation::move_node(&replica, 8, 8, middle, child, [1])]);
+    let counters = harness.op_ref_counters_for_parent(child);
+    assert!(counters.contains(&3));
+    assert!(!counters.contains(&1));
 }
 
 fn assert_replay_cleared<H: MaterializationConformanceHarness>(harness: &H) {
@@ -208,7 +234,9 @@ pub fn out_of_order_move_with_later_payload_catches_up_immediately<
     let child = node(3);
     let insert_p1 = Operation::insert(&replica, 1, 1, NodeId::ROOT, p1, order_key_from_position(0));
     let insert_p2 = Operation::insert(&replica, 2, 2, NodeId::ROOT, p2, order_key_from_position(1));
-    let insert_child = Operation::insert(&replica, 3, 3, p1, child, order_key_from_position(0));
+    // Rewinding the later payload must recognize the empty insert as its previous writer.
+    let insert_child =
+        Operation::insert_with_payload(&replica, 3, 3, p1, child, order_key_from_position(0), []);
     let earlier_payload = Operation::set_payload(&replica, 5, 5, child, vec![7]);
     let out_of_order_move =
         Operation::move_node(&replica, 4, 4, child, p2, order_key_from_position(0));
@@ -459,25 +487,41 @@ pub fn out_of_order_delete_suffix_falls_back_and_restores_parent<
     let parent = node(1);
     let child = node(2);
 
-    let insert_parent = Operation::insert(
+    let insert_parent = Operation::insert_with_payload(
         &replica,
         1,
         1,
         NodeId::ROOT,
         parent,
         order_key_from_position(0),
+        [],
     );
     let insert_child = Operation::insert(&replica, 2, 2, parent, child, order_key_from_position(0));
 
     let mut vv = treecrdt_core::VersionVector::new();
     vv.observe(&replica, 1);
-    let delete_parent = Operation::delete(&replica, 3, 3, parent, Some(vv));
+    let delete_parent = Operation::delete(&replica, 3, 3, parent, Some(vv.clone()));
 
     harness.append_ops(&[insert_parent, delete_parent]);
-    let _ = harness.append_ops_with_materialization_outcome(&[insert_child]);
-
+    let assert_empty_restore = |insert| {
+        let outcome = harness.append_ops_with_materialization_outcome(&[insert]);
+        assert!(
+            outcome.changes.iter().any(|change| matches!(
+                change, MaterializationChange::Restore { node, payload: Some(bytes), .. }
+                    if *node == parent && bytes.is_empty()
+            )),
+            "expected the restored parent to carry empty bytes, got {outcome:?}"
+        );
+    };
+    assert_empty_restore(insert_child);
     assert_replay_cleared(harness);
     assert_eq!(harness.head_seq(), 3);
     assert_eq!(harness.visible_children(NodeId::ROOT), vec![parent]);
     assert_eq!(harness.visible_children(parent), vec![child]);
+
+    // Replay used the rebuilt tree. Delete again and restore in order to read stored bytes.
+    vv.observe(&replica, 2);
+    vv.observe(&replica, 3);
+    harness.append_ops(&[Operation::delete(&replica, 4, 4, parent, Some(vv))]);
+    assert_empty_restore(Operation::insert(&replica, 5, 5, parent, node(3), [2]));
 }

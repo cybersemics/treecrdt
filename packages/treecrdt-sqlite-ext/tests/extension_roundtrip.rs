@@ -16,7 +16,7 @@ use treecrdt_test_support::{
     self as materialization_conformance, MaterializationConformanceHarness,
 };
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 struct JsonOp {
     replica: Vec<u8>,
     counter: u64,
@@ -418,14 +418,12 @@ impl MaterializationConformanceHarness for SqliteConformanceHarness {
         .collect()
     }
 
-    fn op_kinds_for_parent(&self, parent: NodeId) -> Vec<String> {
-        ops_by_oprefs(
-            &self.conn,
-            &oprefs_children(&self.conn, &node_bytes_from_id(parent)),
-        )
-        .iter()
-        .map(|op| op.kind.clone())
-        .collect()
+    fn assert_parent_ops_include(&self, parent: NodeId, expected: &[Operation]) {
+        let refs = oprefs_children(&self.conn, &node_bytes_from_id(parent));
+        let stored = ops_by_oprefs(&self.conn, &refs);
+        for op in json_ops(expected) {
+            assert!(stored.contains(&op), "missing operation {op:?}");
+        }
     }
 }
 
@@ -620,6 +618,56 @@ fn binary_append_validates_complete_batch_before_ingestion() {
 }
 
 #[test]
+fn replay_preserves_empty_payload_on_intermediate_parent() {
+    materialization_conformance::replay_preserves_empty_payload_on_intermediate_parent(
+        &setup_conformance_harness(),
+    );
+}
+
+#[test]
+fn scalar_writes_and_op_reads_distinguish_empty_bytes_from_null() {
+    let conn = setup_conn();
+    let node = node_bytes(1);
+    let insert: String = conn
+        .query_row(
+            "SELECT treecrdt_local_insert(X'01', zeroblob(16), ?1, 'last', NULL, X'')",
+            [&node],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        decode_ops_or_local_result(&insert)[0].payload,
+        Some(Vec::new())
+    );
+    assert_eq!(payload_bytes(&conn, &node), Some(Vec::new()));
+
+    // NULL on an insert omits the write. NULL on a payload op clears the value.
+    let _: String = conn
+        .query_row(
+            "SELECT treecrdt_append_op(X'01', 2, 2, 'insert', zeroblob(16), ?1, NULL, X'01', NULL)",
+            [&node],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(payload_bytes(&conn, &node), Some(Vec::new()));
+
+    for (counter, value) in [(3, None), (4, Some(Vec::<u8>::new()))] {
+        let _: String = conn
+            .query_row(
+                "SELECT treecrdt_append_op(X'01', ?1, ?1, 'payload', NULL, ?2, NULL, NULL, ?3)",
+                rusqlite::params![counter, node, value],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(payload_bytes(&conn, &node), value);
+    }
+    let ops: String = conn.query_row("SELECT treecrdt_ops_since(0)", [], |row| row.get(0)).unwrap();
+    let payloads: Vec<_> =
+        decode_ops_or_local_result(&ops).into_iter().map(|op| op.payload).collect();
+    assert_eq!(payloads, [Some(Vec::new()), None, None, Some(Vec::new())]);
+}
+
+#[test]
 fn remote_append_materializes_only_inserted_ops() {
     let harness = setup_conformance_harness();
     materialization_conformance::append_batch_materializes_only_inserted_ops(&harness);
@@ -704,6 +752,13 @@ fn remote_append_out_of_order_delete_suffix_falls_back_and_restores_parent() {
 
 #[test]
 fn remote_failed_immediate_catch_up_rolls_back_inserted_ops_and_meta() {
+    // ABORT rolls back just the failing statement, leaving savepoint cleanup to the extension.
+    for action in ["ROLLBACK", "ABORT"] {
+        assert_catch_up_rollback(action);
+    }
+}
+
+fn assert_catch_up_rollback(action: &str) {
     let conn = setup_conn();
 
     let replica = ReplicaId::new(b"rollback");
@@ -725,23 +780,25 @@ fn remote_failed_immediate_catch_up_rolls_back_inserted_ops_and_meta() {
     );
 
     append_ops(&conn, &json_ops(&[second]));
-    conn.execute_batch(
+    conn.execute_batch(&format!(
         "CREATE TRIGGER fail_tree_nodes_insert \
          BEFORE INSERT ON tree_nodes \
          BEGIN \
-           SELECT RAISE(ROLLBACK, 'forced catch-up failure'); \
+           SELECT RAISE({action}, 'forced catch-up failure'); \
          END;",
-    )
+    ))
     .unwrap();
 
+    let retry = json_ops(&[first]);
     let mut encoded = Vec::new();
-    ciborium::ser::into_writer(&json_ops(&[first]), &mut encoded).unwrap();
+    ciborium::ser::into_writer(&retry, &mut encoded).unwrap();
     let append_result: rusqlite::Result<String> = conn.query_row(
         "SELECT treecrdt_append_ops(?1)",
         rusqlite::params![encoded],
         |row| row.get(0),
     );
     assert!(append_result.is_err());
+    assert!(conn.is_autocommit(), "open savepoint after {action}");
 
     let (_, _, _, head_seq) = read_tree_meta(&conn);
     let op_count: i64 = conn.query_row("SELECT COUNT(*) FROM ops", [], |row| row.get(0)).unwrap();
@@ -753,6 +810,10 @@ fn remote_failed_immediate_catch_up_rolls_back_inserted_ops_and_meta() {
         visible_children(&conn, &node_bytes(0)),
         vec![node_bytes_from_id(materialization_conformance::node(2))]
     );
+
+    conn.execute_batch("DROP TRIGGER fail_tree_nodes_insert").unwrap();
+    let (outcome, count) = append_ops(&conn, &retry);
+    assert_eq!((outcome.head_seq, count), (2, 2));
 }
 
 #[test]
