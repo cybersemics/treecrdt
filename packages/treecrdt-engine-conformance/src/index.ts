@@ -164,6 +164,10 @@ export function treecrdtEngineConformanceScenarios(): TreecrdtEngineConformanceS
       run: scenarioAppendIdempotentAndHeadLamportMonotonic,
     },
     {
+      name: 'appendMany reports committed inserts when a later chunk fails',
+      run: scenarioAppendCommittedPrefix,
+    },
+    {
       name: 'materialization events: structural batch',
       run: scenarioMaterializationEventStructuralBatch,
     },
@@ -768,6 +772,57 @@ async function scenarioAppendIdempotentAndHeadLamportMonotonic(
     makePayloadOp({ replica, counter: 4, lamport: 9, node, payload: null }),
   ]);
   assertBytesEqual(await (await engine.tree.get(node))!.payload(), null, 'batch payload clear');
+}
+
+async function scenarioAppendCommittedPrefix(ctx: TreecrdtEngineConformanceContext): Promise<void> {
+  const { engine } = ctx;
+  if (!engineRunnerOrNull(engine)) return ctx.skip('engine has no SQLite runner');
+
+  // The first 5,000 inserts fill one sqlite-node chunk or two wa-sqlite chunks.
+  const count = 5_000;
+  const replica = replicaFromLabel('chunk');
+  const ops = Array.from({ length: count + 1 }, (_, i) =>
+    makeInsertOp({
+      replica,
+      counter: i + 1,
+      lamport: i + 1,
+      parent: nodeIdFromInt(0),
+      node: nodeIdFromInt(i + 1),
+      orderKey: orderKeyFromPosition(i),
+    }),
+  );
+  // A malformed version vector rejects the last chunk. Retrying one op at a time
+  // would incorrectly store its first insert.
+  ops.push(
+    makeDeleteOp({
+      replica,
+      counter: count + 2,
+      lamport: count + 2,
+      node: nodeIdFromInt(1),
+      knownState: new TextEncoder().encode('{"entries":[]}'),
+    }),
+  );
+
+  const events = await captureMaterializationEvents(engine, async () => {
+    try {
+      await engine.ops.appendMany(ops, { writeId: 'batch' });
+    } catch {
+      return;
+    }
+    throw new Error('appendMany should reject the invalid delete');
+  });
+  const stored = await engine.ops.all();
+  assertEqual(stored.length, count, 'committed inserts');
+  const changes = events.flatMap((event) => event.changes);
+  assertArrayEqual(
+    changes.map((c) => c.node).sort(),
+    stored.map((op) => op.kind.node).sort(),
+    'reported inserts',
+  );
+  assert(
+    changes.every((c) => c.source?.writeIds?.[0] === 'batch'),
+    'committed chunks keep the writeId',
+  );
 }
 
 async function scenarioMaterializationEventStructuralBatch(
