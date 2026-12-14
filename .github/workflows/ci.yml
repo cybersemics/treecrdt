@@ -257,3 +257,4 @@ jobs:
           pnpm -C packages/treecrdt-postgres-napi test
           pnpm -C packages/sync-protocol/material/postgres test
           pnpm -C packages/sync-protocol/server/postgres-node test
+          pnpm --filter @treecrdt/mcp test

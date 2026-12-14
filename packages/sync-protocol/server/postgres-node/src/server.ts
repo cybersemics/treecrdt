@@ -2,7 +2,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 
-import type { Operation } from '@treecrdt/interface';
+import type { Operation, TreecrdtEngine } from '@treecrdt/interface';
 import { createReplayOnlySyncAuth, deriveOpRefV0 } from '@treecrdt/sync-protocol';
 import type { SyncBackend, SyncPeer, SyncPeerOptions } from '@treecrdt/sync-protocol';
 import { createCapabilityMaterialStore, createOpAuthStore } from '@treecrdt/sync-postgres';
@@ -27,6 +27,10 @@ export type PostgresSyncBackendFactory = {
 };
 
 export type PostgresSyncBackendModule = {
+  createTreecrdtPostgresClient?: (
+    url: string,
+    opts: { docId: string; schemaReady?: boolean },
+  ) => Promise<TreecrdtEngine>;
   createPostgresNapiSyncBackendFactory: (url: string) => PostgresSyncBackendFactory;
 };
 
@@ -51,6 +55,8 @@ export type SyncServerOptions = {
   docIdPattern?: string | RegExp;
   allowDocCreate?: boolean;
   enablePgNotify?: boolean;
+  enableMcp?: boolean;
+  mcpAllowedHosts?: string[];
   pgNotifyChannel?: string;
   rateLimitMaxUpgrades?: number;
   rateLimitWindowMs?: number;
@@ -264,10 +270,12 @@ function isDeniedDecision(
   return decision.allow === false;
 }
 
-function combineUpgradeHooks(
-  ...hooks: Array<WebSocketSyncServerUpgradeHook | undefined>
-): WebSocketSyncServerUpgradeHook | undefined {
-  const active = hooks.filter((hook): hook is WebSocketSyncServerUpgradeHook => Boolean(hook));
+function combineUpgradeHooks<DocId extends string | undefined>(
+  ...hooks: Array<WebSocketSyncServerUpgradeHook<DocId> | undefined>
+): WebSocketSyncServerUpgradeHook<DocId> | undefined {
+  const active = hooks.filter((hook): hook is WebSocketSyncServerUpgradeHook<DocId> =>
+    Boolean(hook),
+  );
   if (active.length === 0) return undefined;
   return async (ctx) => {
     for (const hook of active) {
@@ -278,7 +286,9 @@ function combineUpgradeHooks(
   };
 }
 
-function extractAuthToken(ctx: WebSocketSyncServerUpgradeContext): string | null {
+function extractAuthToken(
+  ctx: WebSocketSyncServerUpgradeContext<string | undefined>,
+): string | null {
   const queryToken = ctx.url.searchParams.get('token')?.trim();
   if (queryToken) return queryToken;
 
@@ -290,7 +300,9 @@ function extractAuthToken(ctx: WebSocketSyncServerUpgradeContext): string | null
   return null;
 }
 
-function createStaticTokenAuthHook(expectedToken: string): WebSocketSyncServerUpgradeHook {
+function createStaticTokenAuthHook(
+  expectedToken: string,
+): WebSocketSyncServerUpgradeHook<string | undefined> {
   return (ctx) => {
     const token = extractAuthToken(ctx);
     if (token && token === expectedToken) return { allow: true };
@@ -330,7 +342,7 @@ function createKnownDocHook(
 function createIpRateLimitHook(
   maxUpgrades: number,
   windowMs: number,
-): WebSocketSyncServerUpgradeHook {
+): WebSocketSyncServerUpgradeHook<string | undefined> {
   const buckets = new Map<string, { startedAt: number; count: number }>();
   let lastPrunedAt = 0;
   return (ctx) => {
@@ -396,7 +408,10 @@ export async function loadPostgresBackendModule(
       `backend module "${name}" does not export createPostgresNapiSyncBackendFactory(url)`,
     );
   }
-  return { createPostgresNapiSyncBackendFactory: mod.createPostgresNapiSyncBackendFactory };
+  return {
+    createPostgresNapiSyncBackendFactory: mod.createPostgresNapiSyncBackendFactory,
+    createTreecrdtPostgresClient: mod.createTreecrdtPostgresClient,
+  };
 }
 
 export function createPostgresNodeDocStore(
@@ -639,7 +654,7 @@ export async function startSyncServer(opts: SyncServerOptions): Promise<SyncServ
   const startedAtMs = Date.parse(startedAt);
   const log = opts.log ?? silentSyncServerLogger;
 
-  if (!Number.isFinite(port) || port <= 0) throw new Error(`invalid port: ${opts.port}`);
+  if (!Number.isFinite(port) || port < 0) throw new Error(`invalid port: ${opts.port}`);
   if (maxCodewords != null && (!Number.isFinite(maxCodewords) || maxCodewords <= 0)) {
     throw new Error(`invalid maxCodewords: ${opts.maxCodewords}`);
   }
@@ -765,7 +780,24 @@ export async function startSyncServer(opts: SyncServerOptions): Promise<SyncServ
 
   const server = await (async () => {
     try {
+      let documentRoute;
+      if (opts.enableMcp) {
+        const open = module.createTreecrdtPostgresClient;
+        if (!open)
+          throw new Error('MCP requires a backend module exporting createTreecrdtPostgresClient');
+        const { createTreecrdtMcpRoute } = await import('@treecrdt/mcp');
+        documentRoute = createTreecrdtMcpRoute({
+          open: (docId) => open(postgresUrl, { docId, schemaReady: !!backendFactory.ensureSchema }),
+          allowedHosts: opts.mcpAllowedHosts,
+          maxRequestBodySize: maxPayloadBytes,
+          onWrite: async (docId, op) => {
+            docs.notifyDocUpdate(docId, [op]);
+            await docUpdateBus?.publishDocUpdate(docId);
+          },
+        });
+      }
       return await startWebSocketSyncServer<Operation>({
+        documentRoute,
         host,
         port,
         maxPayloadBytes,

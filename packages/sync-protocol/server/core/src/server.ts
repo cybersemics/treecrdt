@@ -206,10 +206,10 @@ export interface WebSocketSyncServerDocProvider<Op> {
   open(docId: string): Promise<WebSocketSyncServerDocHandle<Op>>;
 }
 
-export type WebSocketSyncServerUpgradeContext = {
+export type WebSocketSyncServerUpgradeContext<DocId extends string | undefined = string> = {
   req: http.IncomingMessage;
   url: URL;
-  docId: string;
+  docId: DocId;
   remoteAddress: string | null;
 };
 
@@ -223,17 +223,18 @@ export type WebSocketSyncServerUpgradeDecision =
       body?: string;
     };
 
-export type WebSocketSyncServerUpgradeHook = (
-  ctx: WebSocketSyncServerUpgradeContext,
+export type WebSocketSyncServerUpgradeHook<DocId extends string | undefined = string> = (
+  ctx: WebSocketSyncServerUpgradeContext<DocId>,
 ) => Awaitable<void | boolean | WebSocketSyncServerUpgradeDecision>;
 
 export type WebSocketSyncServerHooks = {
-  onRateLimit?: WebSocketSyncServerUpgradeHook;
-  onAuthenticate?: WebSocketSyncServerUpgradeHook;
+  /** A document-independent HTTP request has no docId until a tool selects one. */
+  onRateLimit?: WebSocketSyncServerUpgradeHook<string | undefined>;
+  onAuthenticate?: WebSocketSyncServerUpgradeHook<string | undefined>;
   onAuthorize?: WebSocketSyncServerUpgradeHook;
   onError?: (
     error: unknown,
-    ctx: WebSocketSyncServerUpgradeContext & {
+    ctx: WebSocketSyncServerUpgradeContext<string | undefined> & {
       stage: 'rate_limit' | 'authenticate' | 'authorize';
     },
   ) => void;
@@ -243,6 +244,19 @@ export type WebSocketSyncServerOptions<Op> = {
   host?: string;
   port?: number;
   syncPath?: string;
+  /** An optional HTTP route protected by the same document access hooks as /sync. */
+  documentRoute?: {
+    path: string;
+    handle: (
+      req: http.IncomingMessage,
+      res: http.ServerResponse,
+      access: {
+        pinnedDocId?: string;
+        /** Call before opening the document selected by this operation. */
+        authorize: (docId: string) => Promise<void>;
+      },
+    ) => Promise<void>;
+  };
   healthPath?: string;
   statusPath?: string;
   healthCheck?: () => Awaitable<WebSocketSyncServerHealthResult>;
@@ -319,11 +333,11 @@ function normalizeHookDecision(
   };
 }
 
-async function runUpgradeHook(
+async function runUpgradeHook<DocId extends string | undefined>(
   stage: 'rate_limit' | 'authenticate' | 'authorize',
-  hook: WebSocketSyncServerUpgradeHook | undefined,
+  hook: WebSocketSyncServerUpgradeHook<DocId> | undefined,
   onError: WebSocketSyncServerHooks['onError'] | undefined,
-  ctx: WebSocketSyncServerUpgradeContext,
+  ctx: WebSocketSyncServerUpgradeContext<DocId>,
   log: SyncServerLogger,
 ): Promise<{ allow: true } | { allow: false; statusCode: number; body: string }> {
   if (!hook) return { allow: true };
@@ -366,8 +380,33 @@ export async function startWebSocketSyncServer<Op>(
     throw new Error(`invalid maxPayloadBytes: ${opts.maxPayloadBytes}`);
   }
 
+  const checkDocument = (ctx: WebSocketSyncServerUpgradeContext) =>
+    runUpgradeHook('authorize', opts.hooks?.onAuthorize, opts.hooks?.onError, ctx, log);
+
+  const checkAccess = async (ctx: WebSocketSyncServerUpgradeContext<string | undefined>) => {
+    const hooks = opts.hooks;
+    for (const [stage, hook] of [
+      ['rate_limit', hooks?.onRateLimit],
+      ['authenticate', hooks?.onAuthenticate],
+    ] as const) {
+      const decision = await runUpgradeHook(stage, hook, hooks?.onError, ctx, log);
+      if (!decision.allow) return { ...decision, stage };
+    }
+    if (ctx.docId !== undefined) {
+      const decision = await checkDocument({ ...ctx, docId: ctx.docId });
+      if (!decision.allow) return { ...decision, stage: 'authorize' as const };
+    }
+    return undefined;
+  };
+
   const server = http.createServer((req, res) => {
-    const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+    let url: URL;
+    try {
+      url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+    } catch {
+      res.writeHead(400).end('invalid request URL');
+      return;
+    }
     if (url.pathname === healthPath) {
       void (async () => {
         try {
@@ -413,6 +452,39 @@ export async function startWebSocketSyncServer<Op>(
           res.end(JSON.stringify({ ok: false, error: 'status unavailable' }));
         }
       })();
+      return;
+    }
+
+    const route = opts.documentRoute;
+    if (route && url.pathname === route.path) {
+      const docId = url.searchParams.get('docId') ?? undefined;
+      if (docId === '') {
+        res.writeHead(400).end('missing docId');
+        return;
+      }
+      void (async () => {
+        const ctx = { req, url, docId, remoteAddress: req.socket.remoteAddress ?? null };
+        const denial = await checkAccess(ctx);
+        if (denial) {
+          res.writeHead(denial.statusCode).end(denial.body);
+          return;
+        }
+        await route.handle(req, res, {
+          pinnedDocId: docId,
+          authorize: async (target) => {
+            if (docId !== undefined) {
+              if (target !== docId) throw new Error('Document differs from the URL');
+              return;
+            }
+            const decision = await checkDocument({ ...ctx, docId: target });
+            if (!decision.allow) throw new Error(decision.body);
+          },
+        });
+      })().catch((error) => {
+        log.error('document route failed', { docId, error: syncServerErrorMessage(error) });
+        if (!res.headersSent) res.writeHead(500).end('document route failed');
+        else res.destroy();
+      });
       return;
     }
 
@@ -491,57 +563,15 @@ export async function startWebSocketSyncServer<Op>(
     };
 
     void (async () => {
-      const rateLimitDecision = await runUpgradeHook(
-        'rate_limit',
-        opts.hooks?.onRateLimit,
-        opts.hooks?.onError,
-        ctx,
-        log,
-      );
-      if (!rateLimitDecision.allow) {
+      const denial = await checkAccess(ctx);
+      if (denial) {
         log.info('upgrade denied', {
-          stage: 'rate_limit',
+          stage: denial.stage,
           docId,
-          statusCode: rateLimitDecision.statusCode,
+          statusCode: denial.statusCode,
           remoteAddress: ctx.remoteAddress,
         });
-        denyUpgrade(upgradeSocket, rateLimitDecision.statusCode, rateLimitDecision.body);
-        return;
-      }
-
-      const authDecision = await runUpgradeHook(
-        'authenticate',
-        opts.hooks?.onAuthenticate,
-        opts.hooks?.onError,
-        ctx,
-        log,
-      );
-      if (!authDecision.allow) {
-        log.info('upgrade denied', {
-          stage: 'authenticate',
-          docId,
-          statusCode: authDecision.statusCode,
-          remoteAddress: ctx.remoteAddress,
-        });
-        denyUpgrade(upgradeSocket, authDecision.statusCode, authDecision.body);
-        return;
-      }
-
-      const authorizeDecision = await runUpgradeHook(
-        'authorize',
-        opts.hooks?.onAuthorize,
-        opts.hooks?.onError,
-        ctx,
-        log,
-      );
-      if (!authorizeDecision.allow) {
-        log.info('upgrade denied', {
-          stage: 'authorize',
-          docId,
-          statusCode: authorizeDecision.statusCode,
-          remoteAddress: ctx.remoteAddress,
-        });
-        denyUpgrade(upgradeSocket, authorizeDecision.statusCode, authorizeDecision.body);
+        denyUpgrade(upgradeSocket, denial.statusCode, denial.body);
         return;
       }
 

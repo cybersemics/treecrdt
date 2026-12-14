@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { isIPv6 } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -44,7 +45,7 @@ function clientHostForBindHost(host: string): string {
   if (trimmed === '0.0.0.0' || trimmed === '::' || trimmed === '[::]') {
     return 'localhost';
   }
-  return trimmed;
+  return isIPv6(trimmed) ? `[${trimmed}]` : trimmed;
 }
 
 function readPackageVersion(): string | undefined {
@@ -85,6 +86,7 @@ async function main() {
   const docIdPattern = process.env.TREECRDT_DOC_ID_PATTERN?.trim() || undefined;
   const allowDocCreate = parseBooleanEnv('TREECRDT_ALLOW_DOC_CREATE', true);
   const enablePgNotify = parseBooleanEnv('TREECRDT_PG_NOTIFY_ENABLED', true);
+  const enableMcp = parseBooleanEnv('TREECRDT_MCP_ENABLED', false);
   const pgNotifyChannel =
     process.env.TREECRDT_PG_NOTIFY_CHANNEL?.trim() || 'treecrdt_sync_doc_updates';
   const rateLimitMaxUpgrades = Number(process.env.TREECRDT_RATE_LIMIT_MAX_UPGRADES ?? '0');
@@ -143,6 +145,10 @@ async function main() {
       docIdPattern,
       allowDocCreate,
       enablePgNotify,
+      enableMcp,
+      mcpAllowedHosts: process.env.TREECRDT_MCP_ALLOWED_HOSTS?.split(',')
+        .map((host) => host.trim())
+        .filter(Boolean),
       pgNotifyChannel,
       rateLimitMaxUpgrades,
       rateLimitWindowMs,
@@ -161,6 +167,10 @@ async function main() {
       health: `http://${clientHost}:${handle.port}/health`,
       status: `http://${clientHost}:${handle.port}/status`,
       sync: `ws://${clientHost}:${handle.port}/sync?docId=YOUR_DOC_ID`,
+      ...(enableMcp && {
+        mcpEnabled: true,
+        mcp: `http://${clientHost}:${handle.port}/mcp`,
+      }),
       backendModule: handle.backendModule,
       version: packageVersion,
       gitSha: gitSha ? `${gitSha}${gitDirty ? '-dirty' : ''}` : undefined,

@@ -80,6 +80,10 @@ WebSocket endpoint:
 
 - `ws://localhost:8787/sync?docId=YOUR_DOC_ID`
 
+## Optional MCP endpoint
+
+Set `TREECRDT_MCP_ENABLED=true` to serve MCP at `/mcp` on the same port. Each tool call takes the target document’s `docId`. Install the optional peer package `@treecrdt/mcp` when running outside this workspace. The endpoint uses the same document access hooks as WebSocket sync. [Client configuration and tools](../../../treecrdt-mcp/README.md)
+
 ## Client apps (TypeScript)
 
 To connect a browser or Node client to a server like this one, the repo provides **`@treecrdt/sync`** (`packages/treecrdt-sync`): discovery-based URL resolution, WebSocket transport, and a SQLite-backed `SyncBackend` via `@treecrdt/sync-sqlite`. Lower-level control uses **`@treecrdt/sync-protocol`** and **`@treecrdt/discovery`** directly.
