@@ -274,6 +274,8 @@ function mergeMaterializationOutcomes(outcomes: MaterializationOutcome[]): Mater
   };
 }
 
+const DEFAULT_BULK_OPS = 5_000;
+
 async function treecrdtAppendOps(
   runner: SqliteRunner,
   ops: Operation[],
@@ -283,7 +285,7 @@ async function treecrdtAppendOps(
 ): Promise<MaterializationOutcome> {
   if (ops.length === 0) return emptyMaterializationOutcome();
 
-  const maxBulkOps = opts.maxBulkOps ?? 5_000;
+  const maxBulkOps = opts.maxBulkOps ?? DEFAULT_BULK_OPS;
   const bulkSql = 'SELECT treecrdt_append_ops(?1)';
 
   if (
@@ -294,29 +296,34 @@ async function treecrdtAppendOps(
     throw new Error('treecrdt: delete operations require meta.knownState');
   }
 
-  // Try bulk entrypoint first, chunked to bound the encoded batch size.
-  let bulkFailedAt: number | null = null;
+  // Raw adapter calls return one aggregate. Public clients submit one chunk at a time.
   const outcomes: MaterializationOutcome[] = [];
   for (let start = 0; start < ops.length; start += maxBulkOps) {
     const chunk = ops.slice(start, start + maxBulkOps);
     const payload = buildAppendOpsPayload(chunk, serializeNodeId, serializeReplica);
-    try {
-      const raw = await sqliteGetJson<unknown>(runner, bulkSql, [encode(payload)]);
-      outcomes.push(decodeSqliteMaterializationOutcome(raw));
-    } catch {
-      bulkFailedAt = start;
-      break;
-    }
-  }
-  if (bulkFailedAt === null) return mergeMaterializationOutcomes(outcomes);
-
-  const remaining = ops.slice(bulkFailedAt);
-  for (const op of remaining) {
-    const payload = buildAppendOpsPayload([op], serializeNodeId, serializeReplica);
     const raw = await sqliteGetJson<unknown>(runner, bulkSql, [encode(payload)]);
     outcomes.push(decodeSqliteMaterializationOutcome(raw));
   }
   return mergeMaterializationOutcomes(outcomes);
+}
+
+/** Publish each successful statement before yielding the next chunk to the database. */
+export async function appendSqliteChunks(
+  ops: Operation[],
+  append: (chunk: Operation[]) => Promise<MaterializationOutcome> | MaterializationOutcome,
+  emit: (outcome: MaterializationOutcome) => void,
+  maxBulkOps = DEFAULT_BULK_OPS,
+): Promise<void> {
+  if (!Number.isSafeInteger(maxBulkOps) || maxBulkOps < 1) {
+    throw new RangeError('maxBulkOps must be a positive integer');
+  }
+  // Even an empty append goes through the client's closed-state check.
+  let start = 0;
+  do {
+    const outcome = await append(ops.slice(start, start + maxBulkOps));
+    emit(outcome);
+    start += maxBulkOps;
+  } while (start < ops.length);
 }
 
 async function treecrdtOpsSince(
