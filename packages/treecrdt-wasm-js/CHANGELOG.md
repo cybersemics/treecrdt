@@ -1,5 +1,12 @@
 # @treecrdt/wasm
 
+## 0.1.6
+
+### Patch Changes
+
+- Updated dependencies [22ff1ed]
+  - @treecrdt/interface@0.8.1
+
 ## 0.1.5
 
 ### Patch Changes
