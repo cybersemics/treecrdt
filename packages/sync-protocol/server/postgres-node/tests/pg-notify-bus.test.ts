@@ -1,17 +1,7 @@
 import { beforeEach, expect, test, vi } from 'vitest';
-import type { WebSocketSyncServerOptions } from '@treecrdt/sync-server-core';
 import { silentSyncServerLogger } from '@treecrdt/sync-server-core';
 
 import { PostgresDocUpdateBus, startSyncServer } from '../src/server.ts';
-
-vi.mock('@treecrdt/sync-server-core', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@treecrdt/sync-server-core')>();
-  return {
-    ...actual,
-    startWebSocketSyncServer: <Op>(opts: WebSocketSyncServerOptions<Op>) =>
-      actual.startWebSocketSyncServer({ ...opts, port: 0 }),
-  };
-});
 
 vi.mock('@treecrdt/sync-postgres', () => {
   const createStore = () => ({ init: async () => {}, close: async () => {} });
@@ -26,6 +16,7 @@ const pgMockState = {
 };
 
 const serverOptions = {
+  port: 0,
   host: '127.0.0.1',
   postgresUrl: 'postgres://example.invalid/treecrdt',
   backendModule: new URL('./fixtures/backend.mjs', import.meta.url).href,

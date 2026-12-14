@@ -27,7 +27,16 @@
     "pg": "^8.16.3",
     "pino": "^10.4.0"
   },
+  "peerDependencies": {
+    "@treecrdt/mcp": "workspace:^"
+  },
+  "peerDependenciesMeta": {
+    "@treecrdt/mcp": {
+      "optional": true
+    }
+  },
   "devDependencies": {
+    "@treecrdt/mcp": "workspace:*",
     "@types/node": "^20.19.25",
     "@types/pg": "^8.15.6",
     "pino-pretty": "^13.2.0",
