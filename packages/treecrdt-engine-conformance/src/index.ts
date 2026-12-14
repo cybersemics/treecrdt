@@ -1398,7 +1398,7 @@ function changesForNode(events: MaterializationEvent[], node: string) {
 }
 
 // A deletes a parent after observing the insert of its child.
-async function deletedParentHistory(payload?: Uint8Array) {
+async function deletedParentHistory(payload?: Uint8Array, deleteLamport = 3) {
   const replica = replicaFromLabel('rA');
   const [root, parent, child] = [0, 1, 2].map(nodeIdFromInt);
   const at = (counter: number, lamport = counter) => ({ replica, counter, lamport });
@@ -1410,16 +1410,16 @@ async function deletedParentHistory(payload?: Uint8Array) {
       orderKey: orderKeyFromPosition(counter),
       payload: bytes,
     });
-  const remove = async (counter: number, node: string) =>
+  const remove = async (counter: number, node: string, lamport = counter) =>
     makeDeleteOp({
-      ...at(counter),
+      ...at(counter, lamport),
       node,
       knownState: await versionVectorBytes(replica, counter - 1),
     });
   const history = [
     insert(1, root, parent),
     insert(2, parent, child, payload),
-    await remove(3, parent),
+    await remove(3, parent, deleteLamport),
   ];
   return { root, parent, child, history, at, insert, remove };
 }
@@ -2777,47 +2777,13 @@ async function scenarioDefensiveDeleteReactiveInsert(
   );
 }
 
-async function scenarioDefensiveDeleteOutOfOrderChildInsert(
-  ctx: TreecrdtEngineConformanceContext,
-): Promise<void> {
-  const engine = ctx.engine;
-  const rA = replicaFromLabel('rA');
-  const rB = replicaFromLabel('rB');
-  const root = nodeIdFromInt(0);
-  const parent = nodeIdFromInt(1);
-  const child = nodeIdFromInt(2);
-  // Not on the path to the late insert, so only the restore of its parent shows it again.
-  const sibling = nodeIdFromInt(3);
-
-  await engine.ops.append(
-    makeInsertOp({
-      replica: rA,
-      counter: 1,
-      lamport: 1,
-      parent: root,
-      node: parent,
-      orderKey: orderKeyFromPosition(0),
-    }),
-  );
-  await engine.ops.append(
-    makeInsertOp({
-      replica: rA,
-      counter: 2,
-      lamport: 2,
-      parent,
-      node: sibling,
-      orderKey: orderKeyFromPosition(0),
-    }),
-  );
-  await engine.ops.append(
-    makeDeleteOp({
-      replica: rA,
-      counter: 3,
-      lamport: 4,
-      node: parent,
-      knownState: await versionVectorBytes(rA, 2),
-    }),
-  );
+async function scenarioDefensiveDeleteOutOfOrderChildInsert({
+  engine,
+}: TreecrdtEngineConformanceContext): Promise<void> {
+  const payload = Uint8Array.of(42);
+  const { parent, child: sibling, history } = await deletedParentHistory(payload, 4);
+  const child = nodeIdFromInt(3);
+  for (const op of history) await engine.ops.append(op);
 
   assertArrayEqual(
     (await engine.tree.root.children()).map((node) => node.id),
@@ -2826,17 +2792,32 @@ async function scenarioDefensiveDeleteOutOfOrderChildInsert(
   );
   assertEqual(await engine.tree.get(sibling), undefined, 'sibling hidden after delete');
 
-  // Later we receive an earlier op (lamport=3) from another replica.
-  await engine.ops.append(
-    makeInsertOp({
-      replica: rB,
-      counter: 1,
-      lamport: 3,
-      parent,
-      node: child,
-      orderKey: orderKeyFromPosition(1),
-    }),
+  // The late insert revives the parent. Its sibling predates the replayed operations.
+  const cursor = engine.tree.changedSince ? (await readAllChangedSince(engine, 0)).headSeq : 0;
+  const events = await captureMaterializationEvents(engine, () =>
+    engine.ops.append(
+      makeInsertOp({
+        replica: replicaFromLabel('rB'),
+        counter: 1,
+        lamport: 3,
+        parent,
+        node: child,
+        orderKey: orderKeyFromPosition(3),
+      }),
+    ),
   );
+  const changes = changesForNode(events, sibling);
+  assertEqual(changes.length, 1, 'one sibling change');
+  const restore = changes[0];
+  assert(restore?.kind === 'restore', 'replay reports the restored sibling');
+  assertBytesEqual(restore.payload, payload, 'restored sibling payload');
+  if (engine.tree.changedSince) {
+    const { nodes } = await readAllChangedSince(engine, cursor);
+    assert(
+      nodes.some((n) => n.node === sibling && !n.tombstone),
+      'changedSince reports the restored sibling',
+    );
+  }
 
   assertArrayEqual(
     (await engine.tree.root.children()).map((node) => node.id),
