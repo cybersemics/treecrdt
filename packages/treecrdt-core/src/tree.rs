@@ -253,7 +253,8 @@ where
 
     pub fn local_delete(&mut self, node: NodeId) -> Result<(Operation, LocalFinalizePlan)> {
         let prepared = self.prepare_local_delete(node)?;
-        self.commit_prepared_local(prepared)
+        // No other operation can intervene between capturing this subtree and applying the delete.
+        self.commit_local(prepared, true)
     }
 
     pub fn prepare_local_delete(&mut self, node: NodeId) -> Result<PreparedLocalOp> {
@@ -312,6 +313,14 @@ where
         &mut self,
         prepared: PreparedLocalOp,
     ) -> Result<(Operation, LocalFinalizePlan)> {
+        self.commit_local(prepared, false)
+    }
+
+    fn commit_local(
+        &mut self,
+        prepared: PreparedLocalOp,
+        immediate_delete: bool,
+    ) -> Result<(Operation, LocalFinalizePlan)> {
         let PreparedLocalOp { op, mut plan } = prepared;
         self.version_vector.observe(&self.replica_id, op.meta.id.counter);
         if !self.storage.apply(op.clone())? {
@@ -326,8 +335,17 @@ where
             plan.changes =
                 direct_materialization_changes(snapshot.parent, &op, &self.nodes, &self.payloads)?;
         }
-        let tombstone_changed =
-            self.refresh_tombstones_after(&op, affected_parents(snapshot.parent, &op.kind))?;
+        let node = op.kind.node();
+        let tombstone_changed = if immediate_delete && node != NodeId::ROOT && node != NodeId::TRASH
+        {
+            // The delete already covers the current subtree. Only propagation remains.
+            let mut changed = Vec::new();
+            self.propagate_tombstone(node, snapshot.parent, true, |delta| changed.push(delta))?;
+            changed.sort_by_key(|delta| delta.node);
+            changed
+        } else {
+            self.refresh_tombstones_after(&op, affected_parents(snapshot.parent, &op.kind))?
+        };
         self.op_count += 1;
         self.head = Some(op.clone());
         plan.changes.extend(
@@ -633,7 +651,7 @@ where
     fn refresh_tombstone_subtree(
         &mut self,
         node: NodeId,
-        mut record: impl FnMut(TombstoneDelta),
+        record: impl FnMut(TombstoneDelta),
     ) -> Result<()> {
         let parent = self.nodes.parent(node)?;
         let parent_hidden = match parent {
@@ -642,7 +660,17 @@ where
             }
             _ => false,
         };
-        let mut pending = vec![(node, parent, parent_hidden)];
+        self.propagate_tombstone(node, parent, parent_hidden, record)
+    }
+
+    fn propagate_tombstone(
+        &mut self,
+        node: NodeId,
+        parent: Option<NodeId>,
+        hidden: bool,
+        mut record: impl FnMut(TombstoneDelta),
+    ) -> Result<()> {
+        let mut pending = vec![(node, parent, hidden)];
         while let Some((node, parent, parent_hidden)) = pending.pop() {
             let tombstoned = parent_hidden || self.deleted_here(node)?;
             let previous = self.nodes.tombstone(node)?;

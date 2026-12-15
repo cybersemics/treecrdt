@@ -1,6 +1,6 @@
 use treecrdt_core::{
     LamportClock, LocalPlacement, MaterializationChange, MemoryStorage, NodeId, NoopParentOpIndex,
-    ReplicaId, TreeCrdt,
+    Operation, ReplicaId, TreeCrdt,
 };
 
 #[test]
@@ -989,4 +989,38 @@ fn replay_hides_descendants_then_restores_only_those_without_their_own_delete() 
     )));
     assert_eq!(peer.children(parent).unwrap(), [child]);
     assert!(peer.is_tombstoned(deleted).unwrap());
+}
+
+#[test]
+fn prepared_delete_rechecks_a_child_edited_before_commit() -> treecrdt_core::Result<()> {
+    let mut tree = TreeCrdt::new(
+        ReplicaId::new(b"b"),
+        MemoryStorage::default(),
+        LamportClock::default(),
+    )?;
+    let (parent, child) = (NodeId(1), NodeId(2));
+    tree.local_insert(NodeId::ROOT, parent, LocalPlacement::First, None)?;
+    tree.local_insert(parent, child, LocalPlacement::First, None)?;
+    let pending = tree.prepare_local_delete(parent)?;
+
+    // The concurrent write sorts before the delete but was absent from its snapshot.
+    let stamp = pending.op.meta.lamport;
+    tree.apply_remote(Operation::set_payload(
+        &ReplicaId::new(b"a"),
+        1,
+        stamp,
+        child,
+        [42],
+    ))?;
+    let (_, plan) = tree.commit_prepared_local(pending)?;
+    assert!(plan.changes.is_empty());
+    assert_eq!(tree.children(NodeId::ROOT)?, [parent]);
+    assert_eq!(tree.children(parent)?, [child]);
+    assert_eq!(tree.payload(child)?, Some(vec![42]));
+
+    // A fresh delete now covers the edit.
+    tree.local_delete(parent)?;
+    assert!(tree.is_tombstoned(parent)?);
+    assert!(tree.is_tombstoned(child)?);
+    Ok(())
 }
