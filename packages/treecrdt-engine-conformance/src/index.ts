@@ -192,6 +192,10 @@ export function treecrdtEngineConformanceScenarios(): TreecrdtEngineConformanceS
       run: scenarioMaterializationEventReportsFinalParent,
     },
     {
+      name: 'materialization events: a restored descendant names its final parent',
+      run: scenarioMaterializationEventRestoredChild,
+    },
+    {
       name: 'local ops: a write under a deleted parent reports its restore',
       run: scenarioLocalWriteReportsRestoredParent,
     },
@@ -298,6 +302,18 @@ export function treecrdtEngineConformanceScenarios(): TreecrdtEngineConformanceS
     {
       name: 'defensive delete: out-of-order child insert restores parent',
       run: scenarioDefensiveDeleteOutOfOrderChildInsert,
+    },
+    {
+      name: 'defensive delete: a delete hides the subtree until the node is restored',
+      run: scenarioDefensiveDeleteHidesSubtree,
+    },
+    {
+      name: 'defensive delete: a hidden child can change placement without reappearing',
+      run: scenarioHiddenPlacementStaysHidden,
+    },
+    {
+      name: 'defensive delete: a late delete of a hidden node outlasts its parent restore',
+      run: scenarioDefensiveDeleteLateDeleteOfHiddenNode,
     },
     {
       name: 'defensive delete: a late move that rejects a reviving move hides the node again',
@@ -1375,6 +1391,82 @@ async function scenarioMaterializationEventReportsFinalParent(
   assert(deletion && deletion.kind === 'delete', 'late moves hide the node: a delete is reported');
   assertEqual(lateMoves.parents.get(node), to, 'late moves hide the node: the node moved to to');
   assertEqual(deletion.parentBefore, to, 'late moves hide the node: the delete names to');
+}
+
+function changesForNode(events: MaterializationEvent[], node: string) {
+  return events.flatMap((event) => event.changes).filter((change) => change.node === node);
+}
+
+// A deletes a parent after observing the insert of its child.
+async function deletedParentHistory(payload?: Uint8Array, deleteLamport = 3) {
+  const replica = replicaFromLabel('rA');
+  const [root, parent, child] = [0, 1, 2].map(nodeIdFromInt);
+  const at = (counter: number, lamport = counter) => ({ replica, counter, lamport });
+  const insert = (counter: number, under: string, node: string, bytes?: Uint8Array) =>
+    makeInsertOp({
+      ...at(counter),
+      parent: under,
+      node,
+      orderKey: orderKeyFromPosition(counter),
+      payload: bytes,
+    });
+  const remove = async (counter: number, node: string, lamport = counter) =>
+    makeDeleteOp({
+      ...at(counter, lamport),
+      node,
+      knownState: await versionVectorBytes(replica, counter - 1),
+    });
+  const history = [
+    insert(1, root, parent),
+    insert(2, parent, child, payload),
+    await remove(3, parent, deleteLamport),
+  ];
+  return { root, parent, child, history, at, insert, remove };
+}
+
+async function scenarioMaterializationEventRestoredChild({
+  engine,
+}: TreecrdtEngineConformanceContext): Promise<void> {
+  const { root, parent, child, history, at, insert, remove } = await deletedParentHistory(
+    Uint8Array.of(1),
+  );
+  const other = nodeIdFromInt(3);
+  await engine.ops.appendMany([...history, insert(4, root, other)]);
+
+  // Reinserting the parent shows its child again, then the child moves away.
+  const events = await captureMaterializationEvents(engine, () =>
+    engine.ops.appendMany([
+      insert(5, root, parent),
+      makeMoveOp({ ...at(6), node: child, newParent: other, orderKey: orderKeyFromPosition(0) }),
+    ]),
+  );
+  const moved = changesForNode(events, child);
+  assert(
+    moved.some((change) => change.kind === 'restore'),
+    'the child is restored',
+  );
+  for (const change of moved) {
+    assert('parentAfter' in change, 'the child is reported with its parent');
+    assertEqual(change.parentAfter, other, `${change.kind} reports the final parent`);
+  }
+
+  // B edits the child unaware of the delete that hides it briefly within the batch.
+  const payload = Uint8Array.of(2);
+  const edits = await captureMaterializationEvents(engine, async () =>
+    engine.ops.appendMany([
+      await remove(7, other),
+      makePayloadOp({
+        replica: replicaFromLabel('rB'),
+        counter: 1,
+        lamport: 8,
+        node: child,
+        payload,
+      }),
+    ]),
+  );
+  const edit = changesForNode(edits, child).pop();
+  assert(edit && 'payload' in edit, 'the edit of the child is reported');
+  assertBytesEqual(edit.payload, payload, 'the edit reports the stored payload');
 }
 
 async function scenarioLocalWriteReportsRestoredParent(
@@ -2685,53 +2777,47 @@ async function scenarioDefensiveDeleteReactiveInsert(
   );
 }
 
-async function scenarioDefensiveDeleteOutOfOrderChildInsert(
-  ctx: TreecrdtEngineConformanceContext,
-): Promise<void> {
-  const engine = ctx.engine;
-  const rA = replicaFromLabel('rA');
-  const rB = replicaFromLabel('rB');
-  const root = nodeIdFromInt(0);
-  const parent = nodeIdFromInt(1);
-  const child = nodeIdFromInt(2);
-
-  await engine.ops.append(
-    makeInsertOp({
-      replica: rA,
-      counter: 1,
-      lamport: 1,
-      parent: root,
-      node: parent,
-      orderKey: orderKeyFromPosition(0),
-    }),
-  );
-  await engine.ops.append(
-    makeDeleteOp({
-      replica: rA,
-      counter: 2,
-      lamport: 3,
-      node: parent,
-      knownState: await versionVectorBytes(rA, 1),
-    }),
-  );
+async function scenarioDefensiveDeleteOutOfOrderChildInsert({
+  engine,
+}: TreecrdtEngineConformanceContext): Promise<void> {
+  const payload = Uint8Array.of(42);
+  const { parent, child: sibling, history } = await deletedParentHistory(payload, 4);
+  const child = nodeIdFromInt(3);
+  for (const op of history) await engine.ops.append(op);
 
   assertArrayEqual(
     (await engine.tree.root.children()).map((node) => node.id),
     [],
     'parent hidden after delete',
   );
+  assertEqual(await engine.tree.get(sibling), undefined, 'sibling hidden after delete');
 
-  // Later we receive an earlier op (lamport=2) from another replica.
-  await engine.ops.append(
-    makeInsertOp({
-      replica: rB,
-      counter: 1,
-      lamport: 2,
-      parent,
-      node: child,
-      orderKey: orderKeyFromPosition(0),
-    }),
+  // The late insert revives the parent. Its sibling predates the replayed operations.
+  const cursor = engine.tree.changedSince ? (await readAllChangedSince(engine, 0)).headSeq : 0;
+  const events = await captureMaterializationEvents(engine, () =>
+    engine.ops.append(
+      makeInsertOp({
+        replica: replicaFromLabel('rB'),
+        counter: 1,
+        lamport: 3,
+        parent,
+        node: child,
+        orderKey: orderKeyFromPosition(3),
+      }),
+    ),
   );
+  const changes = changesForNode(events, sibling);
+  assertEqual(changes.length, 1, 'one sibling change');
+  const restore = changes[0];
+  assert(restore?.kind === 'restore', 'replay reports the restored sibling');
+  assertBytesEqual(restore.payload, payload, 'restored sibling payload');
+  if (engine.tree.changedSince) {
+    const { nodes } = await readAllChangedSince(engine, cursor);
+    assert(
+      nodes.some((n) => n.node === sibling && !n.tombstone),
+      'changedSince reports the restored sibling',
+    );
+  }
 
   assertArrayEqual(
     (await engine.tree.root.children()).map((node) => node.id),
@@ -2740,10 +2826,214 @@ async function scenarioDefensiveDeleteOutOfOrderChildInsert(
   );
   assertArrayEqual(
     (await engine.tree.node(parent).children()).map((node) => node.id),
-    [child],
-    'child visible under restored parent',
+    [sibling, child],
+    'children visible under restored parent',
   );
-  assertEqual(await engine.tree.nodeCount(), 2, 'nodeCount after restore');
+  assertEqual(await engine.tree.nodeCount(), 3, 'nodeCount after restore');
+}
+
+async function scenarioHiddenPlacementStaysHidden({
+  engine,
+}: TreecrdtEngineConformanceContext): Promise<void> {
+  const { root, child, history, at, insert, remove } = await deletedParentHistory();
+  const other = nodeIdFromInt(3);
+  await engine.ops.appendMany([...history, insert(4, root, other)]);
+  assertEqual(await engine.tree.get(child), undefined, 'child starts hidden');
+
+  // A listener must never see a visible child, but the hidden edge still needs a new stamp.
+  const move = makeMoveOp({
+    ...at(5),
+    node: child,
+    newParent: other,
+    orderKey: orderKeyFromPosition(5),
+  });
+  for (const placement of [move, insert(7, other, child)]) {
+    const before = engine.tree.changedSince ? (await readAllChangedSince(engine, 0)).headSeq : 0;
+    const deletion = await remove(placement.meta.id.counter + 1, other);
+    const events = await captureMaterializationEvents(engine, () =>
+      engine.ops.appendMany([placement, deletion]),
+    );
+    const changes = changesForNode(events, child);
+    assertEqual(changes.length, 1, 'one hidden child change');
+    const change = changes[0];
+    assert(change?.kind === 'delete', 'hidden child stays deleted');
+    assertEqual(change.parentBefore, other, 'delete names the final parent');
+    assertEqual(await engine.tree.get(child), undefined, 'child ends hidden');
+    if (engine.tree.changedSince) {
+      const { nodes } = await readAllChangedSince(engine, before);
+      const row = nodes.find((n) => n.node === child);
+      assert(row?.tombstone, 'changedSince reports the hidden child');
+      assertEqual(row.parent, other, 'hidden child has its final parent');
+      assertBytesEqual(
+        row.orderKey,
+        orderKeyFromPosition(placement.meta.id.counter),
+        'hidden child has its final order',
+      );
+    }
+  }
+}
+
+async function scenarioDefensiveDeleteLateDeleteOfHiddenNode({
+  engine,
+}: TreecrdtEngineConformanceContext): Promise<void> {
+  const { root, parent, child, history, at } = await deletedParentHistory();
+  const other = nodeIdFromInt(3);
+  await engine.ops.appendMany([
+    ...history,
+    makeInsertOp({
+      replica: replicaFromLabel('rC'),
+      counter: 1,
+      lamport: 5,
+      parent: root,
+      node: other,
+      orderKey: orderKeyFromPosition(1),
+    }),
+  ]);
+
+  // B's concurrent delete of the child arrives late, forcing a replay.
+  await engine.ops.append(
+    makeDeleteOp({
+      replica: replicaFromLabel('rB'),
+      counter: 1,
+      lamport: 4,
+      node: child,
+      knownState: await versionVectorBytes(replicaFromLabel('rA'), 2),
+    }),
+  );
+  await engine.ops.append(
+    makeInsertOp({
+      ...at(4, 6),
+      parent: root,
+      node: parent,
+      orderKey: orderKeyFromPosition(0),
+    }),
+  );
+
+  assertArrayEqual(
+    (await engine.tree.root.children()).map((node) => node.id),
+    [parent, other],
+    'parent restored',
+  );
+  assertArrayEqual(
+    (await engine.tree.node(parent).children()).map((node) => node.id),
+    [],
+    'child stays deleted',
+  );
+}
+
+async function scenarioDefensiveDeleteHidesSubtree(
+  ctx: TreecrdtEngineConformanceContext,
+): Promise<void> {
+  const a = ctx.engine;
+  const b = await ctx.createEngine({ docId: ctx.docId, name: 'peer-b' });
+  const replica = replicaFromLabel('r-subtree');
+  const encoder = new TextEncoder();
+  const root = nodeIdFromInt(0);
+  const [parent, child, grandchild, deleted, deletedChild] = [60, 61, 62, 63, 64].map(
+    nodeIdFromInt,
+  );
+  const subtree: [string, string][] = [
+    [child, parent],
+    [grandchild, child],
+    [deleted, parent],
+    [deletedChild, deleted],
+  ];
+  await a.local.insert(replica, root, parent, { type: 'last' }, encoder.encode(parent));
+  for (const [node, under] of subtree) {
+    await a.local.insert(replica, under, node, { type: 'last' }, encoder.encode(node));
+  }
+  // Deleted on its own, so restoring `parent` doesn't bring it back.
+  await a.local.delete(replica, deleted);
+  await b.ops.appendMany(await a.ops.all());
+  const nodeCount = await a.tree.nodeCount();
+  const cursor = a.tree.changedSince ? (await readAllChangedSince(a, 0)).headSeq : 0;
+
+  const expectShown = async (engine: TreecrdtEngine, shown: string[], label: string) => {
+    for (const [node, under] of subtree) {
+      const visible = shown.includes(node);
+      const handle = engine.tree.node(node);
+      assertEqual((await engine.tree.get(node)) !== undefined, visible, `${label}: get`);
+      assertBytesEqual(
+        await handle.payload(),
+        visible ? encoder.encode(node) : null,
+        `${label}: payload`,
+      );
+      assertEqual((await handle.parent())?.id, visible ? under : undefined, `${label}: parent`);
+    }
+    assertArrayEqual(
+      (await engine.tree.node(child).children()).map((node) => node.id),
+      shown.includes(grandchild) ? [grandchild] : [],
+      `${label}: children`,
+    );
+  };
+  const kinds = (events: MaterializationEvent[], node: string) =>
+    changesForNode(events, node).map((change) => change.kind);
+
+  const hiddenDeleteEvents = await captureMaterializationEvents(a, async () => {
+    await a.local.delete(replica, deletedChild);
+  });
+  assertArrayEqual(kinds(hiddenDeleteEvents, deletedChild), [], 'a delete of a hidden node');
+
+  let deletion!: Operation;
+  const deleteEvents = await captureMaterializationEvents(a, async () => {
+    deletion = await a.local.delete(replica, parent);
+  });
+  await expectShown(a, [], 'after the delete');
+  assertEqual(await a.tree.nodeCount(), nodeCount - 3, 'nodeCount after the delete');
+  const peerDeleteEvents = await captureMaterializationEvents(b, async () => {
+    await b.ops.appendMany(await a.ops.all());
+  });
+  await expectShown(b, [], 'peer after the delete');
+  for (const [label, events] of [
+    ['delete', deleteEvents],
+    ['peer delete', peerDeleteEvents],
+  ] as const) {
+    for (const node of [child, grandchild]) {
+      assertArrayEqual(kinds(events, node), ['delete'], `${label} reports the hidden node`);
+    }
+    assertArrayEqual(kinds(events, deletedChild), [], `${label} skips an already hidden node`);
+  }
+  // An op older than the delete arrives, so the peer replays the delete, which hides nothing new.
+  const lateEvents = await captureMaterializationEvents(b, () =>
+    b.ops.append(
+      makeInsertOp({
+        replica: replicaFromLabel('r-late'),
+        counter: 1,
+        lamport: deletion.meta.lamport - 1,
+        parent: root,
+        node: nodeIdFromInt(65),
+        orderKey: orderKeyFromPosition(0),
+      }),
+    ),
+  );
+  for (const node of [child, grandchild]) {
+    assertArrayEqual(kinds(lateEvents, node), [], 'a late op leaves the hidden subtree alone');
+  }
+  if (a.tree.changedSince) {
+    const { nodes } = await readAllChangedSince(a, cursor);
+    for (const node of [child, grandchild]) {
+      assert(
+        nodes.some((n) => n.node === node && n.tombstone),
+        'changedSince lists the hidden node as deleted',
+      );
+    }
+  }
+
+  // A delete is undone by inserting the node again.
+  const restoreEvents = await captureMaterializationEvents(a, async () => {
+    await a.local.insert(replica, root, parent, { type: 'last' }, encoder.encode(parent));
+  });
+  await expectShown(a, [child, grandchild], 'after the restore');
+  await b.ops.appendMany(await a.ops.all());
+  await expectShown(b, [child, grandchild], 'peer after the restore');
+  for (const node of [child, grandchild]) {
+    const changes = changesForNode(restoreEvents, node);
+    assertEqual(changes.length, 1, 'one change per restored node');
+    const change = changes[0];
+    assert(change?.kind === 'restore', 'restore reports the node shown again');
+    assertBytesEqual(change.payload, encoder.encode(node), 'restore payload');
+  }
+  assertArrayEqual(kinds(restoreEvents, deleted), [], 'a node deleted on its own stays deleted');
 }
 
 async function scenarioDefensiveDeleteLateMoveRejectsRevivingMove(

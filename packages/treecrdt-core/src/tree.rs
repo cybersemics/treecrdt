@@ -8,7 +8,8 @@ use crate::error::{Error, Result};
 use crate::ids::{Lamport, NodeId, OperationId, ReplicaId};
 use crate::ops::{cmp_op_key, cmp_ops, Operation, OperationKind};
 use crate::traits::{
-    Clock, MemoryNodeStore, MemoryPayloadStore, NodeStore, ParentOpIndex, PayloadStore, Storage,
+    Clock, MemoryNodeStore, MemoryPayloadStore, NodeStore, NoopParentOpIndex, ParentOpIndex,
+    PayloadStore, Storage,
 };
 use crate::types::{
     ApplyDelta, LocalFinalizePlan, LocalPlacement, MaterializationChange, MaterializationOutcome,
@@ -144,7 +145,7 @@ where
                 Ok(Some(after_id))
             }
             LocalPlacement::Last => {
-                let mut children = self.children(parent)?;
+                let mut children = self.placement_children(parent)?;
                 if let Some(excluded) = exclude {
                     children.retain(|child| *child != excluded);
                 }
@@ -265,11 +266,8 @@ where
             plan: LocalFinalizePlan {
                 parent_hints: parent_hints_from(old_parent),
                 extra_index_records: Vec::new(),
-                changes: vec![MaterializationChange::Delete {
-                    node,
-                    parent_before: old_parent.filter(|parent| *parent != NodeId::TRASH),
-                    source: None,
-                }],
+                // Only an actual visibility transition produces a delete.
+                changes: Vec::new(),
             },
         })
     }
@@ -328,21 +326,13 @@ where
             plan.changes =
                 direct_materialization_changes(snapshot.parent, &op, &self.nodes, &self.payloads)?;
         }
-        let mut starts = affected_parents(snapshot.parent, &op.kind);
-        starts.push(op.kind.node());
-        let tombstone_changed = self.refresh_tombstones_upward_with_delta(starts)?;
+        let tombstone_changed =
+            self.refresh_tombstones_after(&op, affected_parents(snapshot.parent, &op.kind))?;
         self.op_count += 1;
         self.head = Some(op.clone());
-        // A local write can restore or hide the node and its ancestors, as a remote apply of the
-        // same op would. The plan already reports a local delete of its own node.
-        let deleted = match &op.kind {
-            OperationKind::Delete { node, .. } => Some(*node),
-            _ => None,
-        };
         plan.changes.extend(
             tombstone_changed
                 .into_iter()
-                .filter(|delta| Some(delta.node) != deleted)
                 .filter_map(|delta| materialization_change_from_tombstone_delta(delta, None)),
         );
         Ok((op, plan))
@@ -381,7 +371,8 @@ where
             return self.replay_from_storage();
         }
         for op in accepted {
-            Self::apply_forward(&mut self.nodes, &mut self.payloads, &op)?;
+            let snapshot = Self::apply_forward(&mut self.nodes, &mut self.payloads, &op)?;
+            self.refresh_tombstones_after(&op, affected_parents(snapshot.parent, &op.kind))?;
             self.op_count += 1;
             if self.is_in_order(&op) {
                 self.head = Some(op);
@@ -404,73 +395,37 @@ where
     /// - `Some(delta)` for in-order applies where an exact changed-node set is known,
     /// - `None` for duplicate/not-applied ops or paths that require replay.
     pub fn apply_remote_with_delta(&mut self, op: Operation) -> Result<Option<ApplyDelta>> {
-        self.observe_remote(&op);
-
-        if !self.storage.apply(op.clone())? {
-            return Ok(None);
-        }
-
-        if self.is_in_order(&op) {
-            let snapshot = Self::apply_forward(&mut self.nodes, &mut self.payloads, &op)?;
-            self.op_count += 1;
-            self.head = Some(op.clone());
-
-            let changes =
-                direct_materialization_changes(snapshot.parent, &op, &self.nodes, &self.payloads)?;
-            return Ok(Some(ApplyDelta {
-                snapshot: NodeSnapshotExport {
-                    parent: snapshot.parent,
-                    order_key: snapshot.order_key,
-                },
-                changes,
-            }));
-        }
-
-        // Out-of-order operation: catch derived state up from storage.
-        self.replay_from_storage()?;
-        Ok(None)
+        let mut seq = self.op_count;
+        self.apply_remote_with_materialization_seq(op, &mut NoopParentOpIndex, &mut seq)
     }
 
-    /// Apply a remote op with full materialization bookkeeping.
-    ///
-    /// This wires together core CRDT semantics (`apply_remote_with_delta`),
-    /// a parent-op index (`ParentOpIndex`) for partial sync, and cached
-    /// tombstone flags in the [`NodeStore`]. The materialization sequence
-    /// is advanced only when the operation is actually accepted.
-    ///
-    /// The delta contains raw changes, including both a payload edit and any restore it
-    /// caused. Use [`crate::apply_incremental_ops_with_delta`] for a coalesced batch outcome.
+    /// Apply a remote op and record parent-op index entries for partial sync.
+    /// Coalesce the returned raw changes with the rest of the batch before publication.
+    /// The materialization sequence advances only on an accepted incremental apply.
     pub fn apply_remote_with_materialization_seq<I: ParentOpIndex>(
         &mut self,
         op: Operation,
         index: &mut I,
         seq: &mut u64,
     ) -> Result<Option<ApplyDelta>> {
-        *seq = (*seq).saturating_add(1);
-        let delta = self.apply_remote_with_delta(op.clone())?;
-        let Some(delta) = delta else {
-            *seq = (*seq).saturating_sub(1);
+        self.observe_remote(&op);
+        if !self.storage.apply(op.clone())? {
             return Ok(None);
-        };
-        let snapshot = NodeSnapshot {
-            parent: delta.snapshot.parent,
-            order_key: delta.snapshot.order_key,
-        };
-        Ok(Some(self.finalize_materialized_apply(
-            snapshot,
-            &op,
-            index,
-            *seq,
-            delta.changes,
-        )?))
+        }
+        if !self.is_in_order(&op) {
+            self.replay_from_storage()?;
+            return Ok(None);
+        }
+
+        *seq = seq.saturating_add(1);
+        self.materialize_remote(op, index, *seq).map(Some)
     }
 
-    /// Apply a canonically sorted remote op directly against the current materialized state.
+    /// Apply a canonically sorted remote op and return raw changes for batch coalescing.
     ///
     /// This skips storage persistence and out-of-order detection, and is intended for callers
     /// that already reconstructed/rewound state to the correct prefix and now need to replay a
-    /// suffix in canonical op-key order. As with [`Self::apply_remote_with_materialization_seq`],
-    /// the returned changes are raw and must remain in order until the entire batch is folded.
+    /// suffix in canonical op-key order.
     pub fn apply_sorted_remote_with_materialization<I: ParentOpIndex>(
         &mut self,
         op: Operation,
@@ -478,28 +433,21 @@ where
         seq: u64,
     ) -> Result<ApplyDelta> {
         self.observe_remote(&op);
+        self.materialize_remote(op, index, seq)
+    }
 
+    fn materialize_remote<I: ParentOpIndex>(
+        &mut self,
+        op: Operation,
+        index: &mut I,
+        seq: u64,
+    ) -> Result<ApplyDelta> {
         let snapshot = Self::apply_forward(&mut self.nodes, &mut self.payloads, &op)?;
         self.op_count = seq;
         self.head = Some(op.clone());
 
-        let changes =
+        let mut changes =
             direct_materialization_changes(snapshot.parent, &op, &self.nodes, &self.payloads)?;
-        self.finalize_materialized_apply(snapshot, &op, index, seq, changes)
-    }
-
-    /// Finalize adapter-owned local ops by refreshing tombstones and recording parent-op index rows.
-    ///
-    /// This is intended for adapters that execute local operations directly against core and then
-    /// need to keep external materialized indexes/metadata in sync.
-    fn finalize_materialized_apply<I: ParentOpIndex>(
-        &mut self,
-        snapshot: NodeSnapshot,
-        op: &Operation,
-        index: &mut I,
-        seq: u64,
-        mut changes: Vec<MaterializationChange>,
-    ) -> Result<ApplyDelta> {
         let op_node = op.kind.node();
         let parent_after = match &op.kind {
             OperationKind::Insert { parent, .. } => Some(*parent),
@@ -525,10 +473,8 @@ where
             }
         }
 
-        let mut starts = parents;
-        starts.push(op_node);
-        let tombstone_changed = self.refresh_tombstones_upward_with_delta(starts)?;
-        let source = Some(MaterializationSource::from_op(op));
+        let tombstone_changed = self.refresh_tombstones_after(&op, parents)?;
+        let source = Some(MaterializationSource::from_op(&op));
         for change in &mut changes {
             attach_source_if_missing(change, source.clone());
         }
@@ -556,10 +502,6 @@ where
     ) -> Result<MaterializationOutcome> {
         let seq = head_seq.saturating_add(1);
 
-        let mut refresh_starts: Vec<NodeId> = plan.parent_hints.to_vec();
-        refresh_starts.push(op.kind.node());
-        let tombstone_changed = self.refresh_tombstones_upward_with_delta(refresh_starts)?;
-
         let mut seen: HashSet<NodeId> = HashSet::new();
         for parent in &plan.parent_hints {
             if *parent == NodeId::TRASH || !seen.insert(*parent) {
@@ -580,9 +522,6 @@ where
         for change in &mut changes {
             attach_source_if_missing(change, source.clone());
         }
-        changes.extend(tombstone_changed.into_iter().filter_map(|delta| {
-            materialization_change_from_tombstone_delta(delta, source.clone())
-        }));
 
         Ok(MaterializationOutcome {
             head_seq: seq,
@@ -600,55 +539,94 @@ where
         Ok(self.finalize_local_with_outcome(op, index, head_seq, plan)?.head_seq)
     }
 
-    /// Refresh tombstone cache for nodes on the upward closure of `starts`.
-    ///
-    /// Returns every node whose cached tombstone value actually changed.
-    fn refresh_tombstones_upward_with_delta<I>(&mut self, starts: I) -> Result<Vec<TombstoneDelta>>
-    where
-        I: IntoIterator<Item = NodeId>,
-    {
-        let mut stack: Vec<NodeId> = starts.into_iter().collect();
-        let mut visited: HashSet<NodeId> = HashSet::new();
+    /// Update ancestors first so each descendant can inherit its parent's visibility.
+    /// Report only the nodes that changed visibility.
+    fn refresh_tombstones_after(
+        &mut self,
+        op: &Operation,
+        parents: Vec<NodeId>,
+    ) -> Result<Vec<TombstoneDelta>> {
+        let node = op.kind.node();
+        let top_down = match op.kind {
+            // A delete isn't a change to the subtree, so no ancestor can be hidden or shown by it.
+            OperationKind::Delete { .. } | OperationKind::Tombstone { .. } => vec![node],
+            _ => self.refresh_order(parents.into_iter().chain([node]))?,
+        };
+
         let mut changed: Vec<TombstoneDelta> = Vec::new();
-
-        while let Some(node) = stack.pop() {
-            if node == NodeId::ROOT || node == NodeId::TRASH {
-                continue;
-            }
-            if !visited.insert(node) {
-                continue;
-            }
-            let Some((parent, has_deleted_at)) = self.nodes.parent_and_has_deleted_at(node)? else {
-                continue;
-            };
-
-            if has_deleted_at {
-                let previous = self.nodes.tombstone(node)?;
-                let tombstoned = self.is_tombstoned(node)?;
-                if previous != tombstoned {
-                    self.nodes.set_tombstone(node, tombstoned)?;
-                    changed.push(TombstoneDelta {
-                        node,
-                        parent,
-                        previous,
-                        tombstoned,
-                        payload_after: if tombstoned {
-                            None
-                        } else {
-                            self.payloads.payload(node)?
-                        },
-                    });
-                }
-            }
-
-            if let Some(parent) = parent {
-                stack.push(parent);
-            }
+        for node in top_down {
+            self.refresh_tombstone_subtree(node, |delta| changed.push(delta))?;
         }
 
         changed.sort_by_key(|delta| delta.node);
         changed.dedup_by(|left, right| left.node == right.node);
         Ok(changed)
+    }
+
+    /// Visit each starting node and its ancestors with their own deletes, ancestors first.
+    /// Other ancestors inherit visibility and are refreshed when their parent changes.
+    fn refresh_order(&self, starts: impl Iterator<Item = NodeId>) -> Result<Vec<NodeId>> {
+        let mut visited: HashSet<NodeId> = HashSet::new();
+        let mut top_down: Vec<NodeId> = Vec::new();
+        for start in starts {
+            let mut chain = Vec::new();
+            let mut current = Some(start);
+            while let Some(node) = current {
+                if node == NodeId::ROOT || node == NodeId::TRASH || !visited.insert(node) {
+                    break;
+                }
+                let Some((parent, has_deleted_at)) = self.nodes.parent_and_has_deleted_at(node)?
+                else {
+                    break;
+                };
+                if node == start || has_deleted_at {
+                    chain.push(node);
+                }
+                current = parent;
+            }
+            top_down.extend(chain.into_iter().rev());
+        }
+        Ok(top_down)
+    }
+
+    /// Refresh the tombstone cache for `node` from its parent's cached value and its own
+    /// tombstone, and continue into the children of every node whose value changes.
+    fn refresh_tombstone_subtree(
+        &mut self,
+        node: NodeId,
+        mut record: impl FnMut(TombstoneDelta),
+    ) -> Result<()> {
+        let parent = self.nodes.parent(node)?;
+        let parent_hidden = match parent {
+            Some(parent) if parent != NodeId::ROOT && parent != NodeId::TRASH => {
+                self.nodes.tombstone(parent)?
+            }
+            _ => false,
+        };
+        let mut pending = vec![(node, parent, parent_hidden)];
+        while let Some((node, parent, parent_hidden)) = pending.pop() {
+            let tombstoned = parent_hidden || self.deleted_here(node)?;
+            let previous = self.nodes.tombstone(node)?;
+            if previous == tombstoned {
+                continue;
+            }
+            self.nodes.set_tombstone(node, tombstoned)?;
+            record(TombstoneDelta {
+                node,
+                parent,
+                previous,
+                tombstoned,
+                payload_after: if tombstoned {
+                    None
+                } else {
+                    self.payloads.payload(node)?
+                },
+            });
+            for child in self.nodes.children(node)? {
+                pending.push((child, Some(node), tombstoned));
+            }
+        }
+        Ok(())
     }
 
     pub fn operations_since(&self, lamport: Lamport) -> Result<Vec<Operation>> {
@@ -670,14 +648,27 @@ where
 
         let mut seq: u64 = 0;
         let mut head: Option<Operation> = None;
+        let mut deleted = HashSet::new();
         storage.scan_since(0, &mut |op| {
             clock.observe(op.meta.lamport);
             version_vector.observe(&op.meta.id.replica, op.meta.id.counter);
-            let _ = Self::apply_forward(nodes, payloads, &op)?;
+            Self::apply_forward(nodes, payloads, &op)?;
+            if matches!(
+                op.kind,
+                OperationKind::Delete { .. } | OperationKind::Tombstone { .. }
+            ) {
+                deleted.insert(op.kind.node());
+            }
             seq += 1;
             head = Some(op);
             Ok(())
         })?;
+
+        // The reset starts every row visible. Only deletes can hide a subtree, and
+        // their effect depends on its final structure and winning payload writers.
+        for node in self.refresh_order(deleted.into_iter())? {
+            self.refresh_tombstone_subtree(node, drop)?;
+        }
 
         self.head = head;
         self.op_count = seq;
@@ -686,13 +677,32 @@ where
     }
 
     pub fn children(&self, parent: NodeId) -> Result<Vec<NodeId>> {
+        if self.is_tombstoned(parent)? {
+            return Ok(Vec::new());
+        }
+        self.filtered_children(parent, false)
+    }
+
+    // An edit under a hidden parent can restore it. Preserve its children's order
+    // while still excluding children deleted in their own right.
+    fn placement_children(&self, parent: NodeId) -> Result<Vec<NodeId>> {
+        self.filtered_children(parent, self.is_tombstoned(parent)?)
+    }
+
+    fn filtered_children(&self, parent: NodeId, parent_hidden: bool) -> Result<Vec<NodeId>> {
         if !self.nodes.exists(parent)? {
             return Ok(Vec::new());
         }
         let children = self.nodes.children(parent)?;
         let mut filtered = Vec::with_capacity(children.len());
         for child_id in children {
-            if !self.is_tombstoned(child_id)? {
+            // Only a hidden parent makes the inherited flag ambiguous.
+            let hidden = if parent_hidden {
+                self.deleted_here(child_id)?
+            } else {
+                self.nodes.tombstone(child_id)?
+            };
+            if !hidden {
                 filtered.push(child_id);
             }
         }
@@ -703,12 +713,13 @@ where
         if !self.nodes.exists(node)? {
             return Ok(None);
         }
-        if self.is_tombstoned(node)? {
+        if self.nodes.tombstone(node)? {
             return Ok(Some(NodeId::TRASH));
         }
         Ok(self.nodes.parent(node)?.filter(|&p| p != NodeId::TRASH))
     }
 
+    /// The stored payload, retained even while the node is hidden.
     pub fn payload(&self, node: NodeId) -> Result<Option<Vec<u8>>> {
         self.payloads.payload(node)
     }
@@ -717,10 +728,12 @@ where
         self.payloads.last_writer(node)
     }
 
+    /// Whether this node is hidden by a deletion of itself or an ancestor.
     pub fn is_tombstoned(&self, node: NodeId) -> Result<bool> {
-        if !self.nodes.exists(node)? {
-            return Ok(false);
-        }
+        Ok(self.nodes.exists(node)? && self.nodes.tombstone(node)?)
+    }
+
+    fn deleted_here(&self, node: NodeId) -> Result<bool> {
         let Some(deleted_vv) = self.nodes.deleted_at(node)? else {
             return Ok(false);
         };
@@ -735,7 +748,7 @@ where
     pub fn nodes(&self) -> Result<Vec<(NodeId, Option<NodeId>)>> {
         let mut pairs = Vec::new();
         for id in self.nodes.all_nodes()? {
-            if id == NodeId::TRASH || id == NodeId::ROOT || self.is_tombstoned(id)? {
+            if id == NodeId::TRASH || id == NodeId::ROOT || self.nodes.tombstone(id)? {
                 continue;
             }
             pairs.push((id, self.nodes.parent(id)?));
@@ -813,7 +826,7 @@ where
             return Ok(Vec::new());
         }
 
-        let mut children = self.children(parent)?;
+        let mut children = self.placement_children(parent)?;
         children.retain(|child| *child != node);
 
         let (left, right) = if let Some(after) = after {

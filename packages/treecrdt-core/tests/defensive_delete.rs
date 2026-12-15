@@ -1,5 +1,6 @@
 use treecrdt_core::{
-    LamportClock, LocalPlacement, MemoryStorage, NodeId, NoopParentOpIndex, ReplicaId, TreeCrdt,
+    LamportClock, LocalPlacement, MaterializationChange, MemoryStorage, NodeId, NoopParentOpIndex,
+    ReplicaId, TreeCrdt,
 };
 
 #[test]
@@ -50,6 +51,18 @@ fn defensive_delete_parent_then_insert_child_restores_parent() {
     assert_eq!(crdt_a.nodes().unwrap(), crdt_b.nodes().unwrap());
     crdt_a.validate_invariants().unwrap();
     crdt_b.validate_invariants().unwrap();
+
+    // A received insert restored the parent. Deleting it again must hide both rows.
+    let (_, plan) = crdt_a.local_delete(parent).unwrap();
+    let deleted: Vec<_> = plan
+        .changes
+        .iter()
+        .filter_map(|change| match change {
+            MaterializationChange::Delete { node, .. } => Some(*node),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deleted, [parent, child]);
 }
 
 #[test]
@@ -347,12 +360,17 @@ fn defensive_delete_insert_then_delete_no_restoration() {
 
     crdt_b.apply_remote(delete_op).unwrap();
 
-    assert!(crdt_a.is_tombstoned(parent).unwrap());
-    assert!(crdt_b.is_tombstoned(parent).unwrap());
-    assert_eq!(crdt_a.parent(child).unwrap(), Some(parent));
-    assert_eq!(crdt_b.parent(child).unwrap(), Some(parent));
-
-    assert_eq!(crdt_a.nodes().unwrap(), crdt_b.nodes().unwrap());
+    for tree in [&crdt_a, &crdt_b] {
+        assert!(tree.is_tombstoned(parent).unwrap());
+        assert!(tree.is_tombstoned(child).unwrap());
+        assert_eq!(tree.parent(child).unwrap(), Some(NodeId::TRASH));
+        assert!(tree.nodes().unwrap().is_empty());
+        assert!(tree.children(parent).unwrap().is_empty());
+    }
+    // Hidden children keep their order and can anchor the write that revives their parent.
+    let next = NodeId(3);
+    crdt_a.local_insert(parent, next, LocalPlacement::After(child), None).unwrap();
+    assert_eq!(crdt_a.children(parent).unwrap(), [child, next]);
     crdt_a.validate_invariants().unwrap();
     crdt_b.validate_invariants().unwrap();
 }
@@ -933,4 +951,42 @@ fn materialized_apply_delta_includes_parent_restored_by_unseen_payload_change() 
         affected.contains(&parent),
         "delta should include ancestor tombstone flip"
     );
+}
+
+#[test]
+fn replay_hides_descendants_then_restores_only_those_without_their_own_delete() {
+    let mut tree = TreeCrdt::new(
+        ReplicaId::new(b"a"),
+        MemoryStorage::default(),
+        LamportClock::default(),
+    )
+    .unwrap();
+    let (parent, child, deleted) = (NodeId(1), NodeId(2), NodeId(3));
+    tree.local_insert(NodeId::ROOT, parent, LocalPlacement::First, None).unwrap();
+    tree.local_insert(parent, child, LocalPlacement::First, None).unwrap();
+    tree.local_insert(parent, deleted, LocalPlacement::Last, None).unwrap();
+    tree.local_delete(deleted).unwrap();
+    tree.local_delete(parent).unwrap();
+    let mut peer = TreeCrdt::new(
+        ReplicaId::new(b"b"),
+        MemoryStorage::default(),
+        LamportClock::default(),
+    )
+    .unwrap();
+    // Deliver the parent insert last to force a replay of both deletes.
+    let mut history = tree.operations_since(0).unwrap().into_iter();
+    let first = history.next().unwrap();
+    peer.apply_remote_batch(history).unwrap();
+    peer.apply_remote(first).unwrap();
+    assert!(peer.nodes().unwrap().is_empty());
+    assert!(peer.is_tombstoned(child).unwrap());
+    assert!(peer.children(parent).unwrap().is_empty());
+    let (restore, _) = tree.local_payload(parent, Some(vec![1])).unwrap();
+    let delta = peer.apply_remote_with_delta(restore).unwrap().unwrap();
+    assert!(delta.changes.iter().any(|change| matches!(
+        change,
+        MaterializationChange::Restore { node, .. } if *node == child
+    )));
+    assert_eq!(peer.children(parent).unwrap(), [child]);
+    assert!(peer.is_tombstoned(deleted).unwrap());
 }
