@@ -10,7 +10,7 @@ use super::util::{
 use super::*;
 use treecrdt_core::{
     LamportClock, LocalFinalizePlan, LocalPlacement, MaterializationCursor, Operation,
-    OperationKind, PreparedLocalOp, ReplicaId, TreeCrdt,
+    OperationKind, ReplicaId, TreeCrdt,
 };
 
 #[derive(serde::Serialize)]
@@ -302,17 +302,13 @@ fn run_local_core_op<F>(
     doc_id: Vec<u8>,
     replica: Vec<u8>,
     savepoint_name: &str,
-    build: F,
+    apply: F,
 ) -> Result<JsonLocalOpResult, c_int>
 where
-    F: FnOnce(&mut LocalCrdt) -> treecrdt_core::Result<PreparedLocalOp>,
+    F: FnOnce(&mut LocalCrdt) -> treecrdt_core::Result<(Operation, LocalFinalizePlan)>,
 {
     let mut session = begin_local_core_op(db, &doc_id, &replica, savepoint_name)?;
-    let prepared = match build(&mut session.crdt) {
-        Ok(v) => v,
-        Err(err) => return Err(session.rollback(sqlite_err_from_core(err))),
-    };
-    let (op, plan) = match session.crdt.commit_prepared_local(prepared) {
+    let (op, plan) = match apply(&mut session.crdt) {
         Ok(v) => v,
         Err(err) => return Err(session.rollback(sqlite_err_from_core(err))),
     };
@@ -411,7 +407,7 @@ pub(super) unsafe extern "C" fn treecrdt_local_insert(
         }
     };
     let out = match run_local_core_op(db, doc_id, replica, "treecrdt_local_insert", |crdt| {
-        crdt.prepare_local_insert(parent_id, node_id, placement, payload.clone())
+        crdt.local_insert(parent_id, node_id, placement, payload.clone())
     }) {
         Ok(v) => v,
         Err(rc) => {
@@ -514,7 +510,7 @@ pub(super) unsafe extern "C" fn treecrdt_local_move(
         }
     };
     let out = match run_local_core_op(db, doc_id, replica, "treecrdt_local_move", |crdt| {
-        crdt.prepare_local_move(node_id, new_parent_id, placement)
+        crdt.local_move(node_id, new_parent_id, placement)
     }) {
         Ok(v) => v,
         Err(rc) => {
@@ -584,7 +580,7 @@ pub(super) unsafe extern "C" fn treecrdt_local_delete(
 
     let node_id = NodeId(u128::from_be_bytes(node));
     let out = match run_local_core_op(db, doc_id, replica, "treecrdt_local_delete", |crdt| {
-        crdt.prepare_local_delete(node_id)
+        crdt.local_delete(node_id)
     }) {
         Ok(v) => v,
         Err(rc) => {
@@ -656,7 +652,7 @@ pub(super) unsafe extern "C" fn treecrdt_local_payload(
 
     let node_id = NodeId(u128::from_be_bytes(node));
     let out = match run_local_core_op(db, doc_id, replica, "treecrdt_local_payload", |crdt| {
-        crdt.prepare_local_payload(node_id, payload.clone())
+        crdt.local_payload(node_id, payload.clone())
     }) {
         Ok(v) => v,
         Err(rc) => {

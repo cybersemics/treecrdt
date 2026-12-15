@@ -253,7 +253,8 @@ where
 
     pub fn local_delete(&mut self, node: NodeId) -> Result<(Operation, LocalFinalizePlan)> {
         let prepared = self.prepare_local_delete(node)?;
-        self.commit_prepared_local(prepared)
+        // No other operation can intervene between capturing this subtree and applying the delete.
+        self.commit_local(prepared, true)
     }
 
     pub fn prepare_local_delete(&mut self, node: NodeId) -> Result<PreparedLocalOp> {
@@ -312,6 +313,14 @@ where
         &mut self,
         prepared: PreparedLocalOp,
     ) -> Result<(Operation, LocalFinalizePlan)> {
+        self.commit_local(prepared, false)
+    }
+
+    fn commit_local(
+        &mut self,
+        prepared: PreparedLocalOp,
+        immediate_delete: bool,
+    ) -> Result<(Operation, LocalFinalizePlan)> {
         let PreparedLocalOp { op, mut plan } = prepared;
         self.version_vector.observe(&self.replica_id, op.meta.id.counter);
         if !self.storage.apply(op.clone())? {
@@ -326,8 +335,17 @@ where
             plan.changes =
                 direct_materialization_changes(snapshot.parent, &op, &self.nodes, &self.payloads)?;
         }
-        let tombstone_changed =
-            self.refresh_tombstones_after(&op, affected_parents(snapshot.parent, &op.kind))?;
+        let node = op.kind.node();
+        let tombstone_changed = if immediate_delete && node != NodeId::ROOT && node != NodeId::TRASH
+        {
+            // The delete already covers the current subtree. Only propagation remains.
+            let mut changed = Vec::new();
+            self.propagate_tombstone(node, snapshot.parent, true, |delta| changed.push(delta))?;
+            changed.sort_by_key(|delta| delta.node);
+            changed
+        } else {
+            self.refresh_tombstones_after(&op, affected_parents(snapshot.parent, &op.kind))?
+        };
         self.op_count += 1;
         self.head = Some(op.clone());
         plan.changes.extend(
@@ -547,15 +565,54 @@ where
         parents: Vec<NodeId>,
     ) -> Result<Vec<TombstoneDelta>> {
         let node = op.kind.node();
-        let top_down = match op.kind {
+        let mut top_down = match op.kind {
             // A delete isn't a change to the subtree, so no ancestor can be hidden or shown by it.
             OperationKind::Delete { .. } | OperationKind::Tombstone { .. } => vec![node],
             _ => self.refresh_order(parents.into_iter().chain([node]))?,
         };
 
-        let mut changed: Vec<TombstoneDelta> = Vec::new();
-        for node in top_down {
-            self.refresh_tombstone_subtree(node, |delta| changed.push(delta))?;
+        if top_down.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Even when both parents keep their visibility, a placement may cross a hidden edge.
+        let placement = matches!(
+            op.kind,
+            OperationKind::Insert { .. } | OperationKind::Move { .. }
+        );
+        if placement && !top_down.contains(&node) {
+            top_down.push(node);
+        }
+
+        // A delete missing a surviving change cannot hide an already visible ancestor.
+        let surviving = match op.kind {
+            // Use the winner even when the incoming write lost.
+            OperationKind::Payload { .. } => self.payloads.last_writer(node)?.map(|(_, id)| {
+                let mut vv = VersionVector::new();
+                vv.observe(&id.replica, id.counter);
+                vv
+            }),
+            // Only an applied move stamps both parents. A reinsert omits the old parent.
+            OperationKind::Move { .. } => {
+                let moved = Self::operation_version_vector(op);
+                self.nodes.last_change(node)?.is_aware_of(&moved).then_some(moved)
+            }
+            _ => None,
+        };
+        let mut changed = Vec::new();
+        for candidate in top_down {
+            if let Some(change) = &surviving {
+                if !(placement && candidate == node)
+                    && !self.nodes.tombstone(candidate)?
+                    && self
+                        .nodes
+                        .deleted_at(candidate)?
+                        .is_some_and(|delete| !delete.is_aware_of(change))
+                {
+                    continue;
+                }
+            }
+            self.refresh_tombstone_subtree(candidate, |delta| changed.push(delta))?;
         }
 
         changed.sort_by_key(|delta| delta.node);
@@ -563,8 +620,8 @@ where
         Ok(changed)
     }
 
-    /// Visit each starting node and its ancestors with their own deletes, ancestors first.
-    /// Other ancestors inherit visibility and are refreshed when their parent changes.
+    /// Collect nodes with their own deletes on the affected paths, ancestors first.
+    /// Other nodes inherit visibility when their parent changes.
     fn refresh_order(&self, starts: impl Iterator<Item = NodeId>) -> Result<Vec<NodeId>> {
         let mut visited: HashSet<NodeId> = HashSet::new();
         let mut top_down: Vec<NodeId> = Vec::new();
@@ -579,7 +636,7 @@ where
                 else {
                     break;
                 };
-                if node == start || has_deleted_at {
+                if has_deleted_at {
                     chain.push(node);
                 }
                 current = parent;
@@ -594,7 +651,7 @@ where
     fn refresh_tombstone_subtree(
         &mut self,
         node: NodeId,
-        mut record: impl FnMut(TombstoneDelta),
+        record: impl FnMut(TombstoneDelta),
     ) -> Result<()> {
         let parent = self.nodes.parent(node)?;
         let parent_hidden = match parent {
@@ -603,7 +660,17 @@ where
             }
             _ => false,
         };
-        let mut pending = vec![(node, parent, parent_hidden)];
+        self.propagate_tombstone(node, parent, parent_hidden, record)
+    }
+
+    fn propagate_tombstone(
+        &mut self,
+        node: NodeId,
+        parent: Option<NodeId>,
+        hidden: bool,
+        mut record: impl FnMut(TombstoneDelta),
+    ) -> Result<()> {
+        let mut pending = vec![(node, parent, hidden)];
         while let Some((node, parent, parent_hidden)) = pending.pop() {
             let tombstoned = parent_hidden || self.deleted_here(node)?;
             let previous = self.nodes.tombstone(node)?;
@@ -677,20 +744,21 @@ where
     }
 
     pub fn children(&self, parent: NodeId) -> Result<Vec<NodeId>> {
-        if self.is_tombstoned(parent)? {
-            return Ok(Vec::new());
-        }
         self.filtered_children(parent, false)
     }
 
     // An edit under a hidden parent can restore it. Preserve its children's order
     // while still excluding children deleted in their own right.
     fn placement_children(&self, parent: NodeId) -> Result<Vec<NodeId>> {
-        self.filtered_children(parent, self.is_tombstoned(parent)?)
+        self.filtered_children(parent, true)
     }
 
-    fn filtered_children(&self, parent: NodeId, parent_hidden: bool) -> Result<Vec<NodeId>> {
+    fn filtered_children(&self, parent: NodeId, for_placement: bool) -> Result<Vec<NodeId>> {
         if !self.nodes.exists(parent)? {
+            return Ok(Vec::new());
+        }
+        let parent_hidden = self.nodes.tombstone(parent)?;
+        if parent_hidden && !for_placement {
             return Ok(Vec::new());
         }
         let children = self.nodes.children(parent)?;
@@ -737,6 +805,10 @@ where
         let Some(deleted_vv) = self.nodes.deleted_at(node)? else {
             return Ok(false);
         };
+        // If the delete missed a structural change here, it cannot cover the subtree.
+        if !deleted_vv.is_aware_of(&self.nodes.last_change(node)?) {
+            return Ok(false);
+        }
         let subtree_vv = self.subtree_version_vector(node)?;
         Ok(deleted_vv.is_aware_of(&subtree_vv))
     }
