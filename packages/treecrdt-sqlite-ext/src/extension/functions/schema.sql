@@ -71,12 +71,7 @@ CREATE INDEX IF NOT EXISTS idx_tree_nodes_parent_order_key_node ON tree_nodes(pa
 CREATE INDEX IF NOT EXISTS idx_tree_nodes_parent_tombstone_order_key_node ON tree_nodes(parent, tombstone, order_key, node);
 CREATE INDEX IF NOT EXISTS idx_oprefs_children_parent_seq ON oprefs_children(parent, seq);
 
--- Exactly one application projection can own the extra columns of a database.
--- Its executable SQL is supplied by the application on each connection.
-CREATE TABLE IF NOT EXISTS tree_app_schema (
-  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-  schema_id TEXT NOT NULL
-);
+-- Only the payload_schema_id persists in meta. The application supplies SQL on each connection.
 CREATE TEMP TABLE IF NOT EXISTS tree_payload_projection (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
   statement TEXT NOT NULL

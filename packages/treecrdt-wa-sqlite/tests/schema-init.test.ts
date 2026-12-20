@@ -1,5 +1,5 @@
 import { expect, test, vi } from 'vitest';
-import { loadWaSqliteNode } from '../dist/node/load-wa-sqlite.js';
+import { createTreecrdtClient, loadWaSqliteNode } from '../dist/index.node.js';
 import { createDatabase } from '../src/db.js';
 import { openTreecrdtDbWithLoader } from '../src/open-core.js';
 import { buildDirectClient } from '../src/client.js';
@@ -11,7 +11,7 @@ const payloadSchema = {
   projectionSql: 'UPDATE tree_nodes SET title = CAST(?2 AS TEXT) WHERE node = ?1',
 };
 
-test('reopening requires the installed schema and binds it without repeating setup', async () => {
+test('reopening requires the installed schema and binds it before pending replay', async () => {
   const loaded = await loadWaSqliteNode();
   const open = loaded.sqlite3.open_v2.bind(loaded.sqlite3);
   vi.spyOn(loaded.sqlite3, 'open_v2').mockImplementation(() => open('/projection.db'));
@@ -21,7 +21,20 @@ test('reopening requires the installed schema and binds it without repeating set
     );
 
   const original = await connect(payloadSchema);
-  await original.close();
+  try {
+    await original.local.payload(
+      new Uint8Array(32).fill(1),
+      original.tree.root.id,
+      new TextEncoder().encode('Pear'),
+    );
+    // Force replay from the start and make a skipped projection observable.
+    await original.runner.exec(`
+      UPDATE tree_nodes SET title = NULL WHERE node = zeroblob(16);
+      UPDATE tree_meta SET replay_lamport = 0, replay_replica = X'', replay_counter = 0 WHERE id = 1;
+    `);
+  } finally {
+    await original.close();
+  }
   await expect(connect()).rejects.toThrow('Database uses payload schema notes');
   await expect(connect({ ...payloadSchema, id: 'other' })).rejects.toThrow(
     'Database uses payload schema notes',
@@ -29,17 +42,35 @@ test('reopening requires the installed schema and binds it without repeating set
 
   const client = await connect(payloadSchema);
   try {
+    const title = () =>
+      client.runner.getText('SELECT title FROM tree_nodes WHERE node = zeroblob(16)');
+    expect(await title()).toBe('Pear');
     await client.ops.append({
-      meta: { id: { replica: new Uint8Array(32).fill(1), counter: 1 }, lamport: 1 },
+      meta: { id: { replica: new Uint8Array(32).fill(2), counter: 1 }, lamport: 2 },
       kind: {
         type: 'payload',
         node: client.tree.root.id,
         payload: new TextEncoder().encode('Apple'),
       },
     });
-    expect(
-      await client.runner.getText('SELECT title FROM tree_nodes WHERE node = zeroblob(16)'),
-    ).toBe('Apple');
+    expect(await title()).toBe('Apple');
+  } finally {
+    await client.close();
+  }
+});
+
+test('a configured database rejects writes without its connection-local projection', async () => {
+  const client = await createTreecrdtClient({ docId: 'unbound', payloadSchema });
+  try {
+    await client.runner.exec('DELETE FROM temp.tree_payload_projection');
+    await expect(
+      client.local.payload(
+        new Uint8Array(32).fill(1),
+        client.tree.root.id,
+        new TextEncoder().encode('Pear'),
+      ),
+    ).rejects.toThrow();
+    expect(await client.ops.all()).toHaveLength(0);
   } finally {
     await client.close();
   }

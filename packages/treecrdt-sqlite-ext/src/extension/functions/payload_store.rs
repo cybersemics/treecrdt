@@ -19,7 +19,11 @@ pub(super) struct SqlitePayloadStore {
 
 impl SqlitePayloadStore {
     pub(super) fn prepare(db: *mut sqlite3) -> treecrdt_core::Result<Self> {
-        let config = LazyStatement::new(db, c"SELECT p.statement FROM tree_app_schema s LEFT JOIN temp.tree_payload_projection p USING(singleton)");
+        // A configured database with no connection-local projection returns NULL, not zero rows.
+        let config = LazyStatement::new(
+            db,
+            c"SELECT (SELECT statement FROM temp.tree_payload_projection) FROM meta WHERE key = 'payload_schema_id'",
+        );
         let stmt = config.get()?;
         let projection = unsafe {
             match sqlite_step(stmt) {

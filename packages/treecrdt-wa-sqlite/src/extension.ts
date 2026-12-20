@@ -40,9 +40,9 @@ export async function initializeDatabase(
   await db.exec('BEGIN IMMEDIATE');
   try {
     await db.exec(schema);
-    // Pin the ID before releasing the write lock to another opening connection.
-    if (docId !== undefined) await db.getText('SELECT treecrdt_set_doc_id(?1)', [docId]);
+    // Setting the document ID can replay pending operations, which need the projection.
     if (client) await initializePayloadSchema(db, client.sqlite3, handle, client.payloadSchema);
+    if (docId !== undefined) await db.getText('SELECT treecrdt_set_doc_id(?1)', [docId]);
     await db.exec('COMMIT');
   } catch (error) {
     try {
@@ -60,7 +60,7 @@ async function initializePayloadSchema(
   handle: number,
   schema?: PayloadSchema,
 ): Promise<void> {
-  const installedId = await db.getText('SELECT schema_id FROM tree_app_schema');
+  const installedId = await db.getText("SELECT value FROM meta WHERE key = 'payload_schema_id'");
   if (installedId !== null && installedId !== schema?.id) {
     throw new Error(`Database uses payload schema ${installedId}`);
   }
@@ -72,7 +72,7 @@ async function initializePayloadSchema(
   }
   if (installedId === null) {
     await db.exec(setupSql);
-    await db.run('INSERT INTO tree_app_schema VALUES (1, ?1)', [id]);
+    await db.run("INSERT INTO meta(key, value) VALUES ('payload_schema_id', ?1)", [id]);
   }
 
   // Compile against the installed columns. The scoped iterator finalizes each statement.
