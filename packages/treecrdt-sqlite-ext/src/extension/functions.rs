@@ -32,10 +32,11 @@ use schema::*;
 use sqlite_api::*;
 use util::drop_cstring;
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
 use std::ptr::null_mut;
 use std::slice;
+use std::sync::{Arc, OnceLock};
 
 pub(super) use treecrdt_core::{Lamport, NodeId, VersionVector};
 
@@ -109,7 +110,7 @@ pub extern "C" fn sqlite3_treecrdt_init(
         return rc;
     }
 
-    register_functions(db, pz_err_msg)
+    register_functions(db)
 }
 
 /// Register functions without accessing the database. Browser VFS implementations
@@ -122,285 +123,93 @@ pub extern "C" fn sqlite3_treecrdt_init(
 #[no_mangle]
 pub unsafe extern "C" fn sqlite3_treecrdt_register(
     db: *mut sqlite3,
-    pz_err_msg: *mut *mut c_char,
+    _pz_err_msg: *mut *mut c_char,
     p_api: *const sqlite3_api_routines,
 ) -> c_int {
     if let Err(rc) = unsafe { set_sqlite3_api(p_api) } {
         return rc;
     }
-    register_functions(db, pz_err_msg)
+    register_functions(db)
 }
 
-fn register_functions(db: *mut sqlite3, pz_err_msg: *mut *mut c_char) -> c_int {
-    let rc_schema = sqlite_create_function_v2(
-        db,
-        c"treecrdt_schema".as_ptr(),
-        0,
-        SQLITE_UTF8 as c_int,
-        null_mut(),
-        Some(treecrdt_schema_fn),
-        None,
-        None,
-        None,
-    );
-    if rc_schema != SQLITE_OK as c_int {
-        return rc_schema;
+type PayloadProjection = OnceLock<CString>;
+
+unsafe extern "C" fn drop_projection(ptr: *mut c_void) {
+    // SQLite releases each registration's reference on failure, replacement, or close.
+    unsafe { drop(Arc::from_raw(ptr.cast::<PayloadProjection>())) };
+}
+
+unsafe extern "C" fn treecrdt_set_payload_projection(
+    ctx: *mut sqlite3_context,
+    _argc: c_int,
+    argv: *mut *mut sqlite3_value,
+) {
+    // The session validates the statement against the installed columns before binding it.
+    let sql = util::read_text(unsafe { *argv });
+    let Some(sql) = CString::new(sql).ok().filter(|sql| !sql.as_bytes().is_empty()) else {
+        sqlite_result_error(ctx, c"invalid payload projection".as_ptr());
+        return;
+    };
+    let projection = unsafe { &*sqlite_user_data(ctx).cast::<PayloadProjection>() };
+    if projection.set(sql).is_err() {
+        sqlite_result_error(ctx, c"payload projection already bound".as_ptr());
+        return;
     }
+    sqlite_result_int(ctx, 1);
+}
 
-    let rc = {
-        let name = CString::new("treecrdt_version").expect("static name");
+fn register_functions(db: *mut sqlite3) -> c_int {
+    type Scalar = unsafe extern "C" fn(*mut sqlite3_context, c_int, *mut *mut sqlite3_value);
+    // Each connection has one immutable projection shared by its SQLite callbacks.
+    let projection = Arc::new(PayloadProjection::new());
+    let register = |name: &CStr, arity, function: Scalar, flags| {
         sqlite_create_function_v2(
             db,
             name.as_ptr(),
+            arity,
+            SQLITE_UTF8 as c_int | flags,
+            Arc::into_raw(Arc::clone(&projection)).cast_mut().cast(),
+            Some(function),
+            None,
+            None,
+            Some(drop_projection),
+        )
+    };
+
+    let functions: &[(&CStr, c_int, Scalar)] = &[
+        (c"treecrdt_schema", 0, treecrdt_schema_fn),
+        (c"treecrdt_version", 0, treecrdt_version_fn),
+        (c"treecrdt_append_op", 9, treecrdt_append_op),
+        (c"treecrdt_append_ops", 1, treecrdt_append_ops),
+        (c"treecrdt_set_doc_id", 1, treecrdt_set_doc_id),
+        (c"treecrdt_doc_id", 0, treecrdt_doc_id),
+        (
+            c"treecrdt_ensure_materialized",
             0,
-            SQLITE_UTF8 as c_int,
-            null_mut(),
-            Some(treecrdt_version_fn),
-            None,
-            None,
-            None,
-        )
-    };
-
-    let rc_append = {
-        let name = CString::new("treecrdt_append_op").expect("static name");
-        sqlite_create_function_v2(
-            db,
-            name.as_ptr(),
-            9,
-            SQLITE_UTF8 as c_int,
-            null_mut(),
-            Some(treecrdt_append_op),
-            None,
-            None,
-            None,
-        )
-    };
-    let _rc_append_batch = {
-        let name = CString::new("treecrdt_append_ops").expect("static name");
-        sqlite_create_function_v2(
-            db,
-            name.as_ptr(),
-            1,
-            SQLITE_UTF8 as c_int,
-            null_mut(),
-            Some(treecrdt_append_ops),
-            None,
-            None,
-            None,
-        )
-    };
-
-    let rc_set_doc_id = {
-        let name = CString::new("treecrdt_set_doc_id").expect("static name");
-        sqlite_create_function_v2(
-            db,
-            name.as_ptr(),
-            1,
-            SQLITE_UTF8 as c_int,
-            null_mut(),
-            Some(treecrdt_set_doc_id),
-            None,
-            None,
-            None,
-        )
-    };
-    let rc_doc_id = {
-        let name = CString::new("treecrdt_doc_id").expect("static name");
-        sqlite_create_function_v2(
-            db,
-            name.as_ptr(),
-            0,
-            SQLITE_UTF8 as c_int,
-            null_mut(),
-            Some(treecrdt_doc_id),
-            None,
-            None,
-            None,
-        )
-    };
-    let rc_ensure_materialized = {
-        let name = CString::new("treecrdt_ensure_materialized").expect("static name");
-        sqlite_create_function_v2(
-            db,
-            name.as_ptr(),
-            0,
-            SQLITE_UTF8 as c_int,
-            null_mut(),
-            Some(treecrdt_ensure_materialized),
-            None,
-            None,
-            None,
-        )
-    };
-
-    let rc_oprefs_all = {
-        let name = CString::new("treecrdt_oprefs_all").expect("static name");
-        sqlite_create_function_v2(
-            db,
-            name.as_ptr(),
-            0,
-            SQLITE_UTF8 as c_int,
-            null_mut(),
-            Some(treecrdt_oprefs_all),
-            None,
-            None,
-            None,
-        )
-    };
-    let rc_oprefs_children = {
-        let name = CString::new("treecrdt_oprefs_children").expect("static name");
-        sqlite_create_function_v2(
-            db,
-            name.as_ptr(),
-            1,
-            SQLITE_UTF8 as c_int,
-            null_mut(),
-            Some(treecrdt_oprefs_children),
-            None,
-            None,
-            None,
-        )
-    };
-    let rc_ops_by_oprefs = {
-        let name = CString::new("treecrdt_ops_by_oprefs").expect("static name");
-        sqlite_create_function_v2(
-            db,
-            name.as_ptr(),
-            1,
-            SQLITE_UTF8 as c_int,
-            null_mut(),
-            Some(treecrdt_ops_by_oprefs),
-            None,
-            None,
-            None,
-        )
-    };
-
-    let rc_since = {
-        let name = CString::new("treecrdt_ops_since").expect("static name");
-        // -1 allows 1 or 2 args (lamport, optional root node filter)
-        sqlite_create_function_v2(
-            db,
-            name.as_ptr(),
-            -1,
-            SQLITE_UTF8 as c_int,
-            null_mut(),
-            Some(treecrdt_ops_since),
-            None,
-            None,
-            None,
-        )
-    };
-
-    let rc_local_insert = {
-        let name = CString::new("treecrdt_local_insert").expect("static name");
-        sqlite_create_function_v2(
-            db,
-            name.as_ptr(),
-            6,
-            SQLITE_UTF8 as c_int,
-            null_mut(),
-            Some(treecrdt_local_insert),
-            None,
-            None,
-            None,
-        )
-    };
-    let rc_local_move = {
-        let name = CString::new("treecrdt_local_move").expect("static name");
-        sqlite_create_function_v2(
-            db,
-            name.as_ptr(),
-            5,
-            SQLITE_UTF8 as c_int,
-            null_mut(),
-            Some(treecrdt_local_move),
-            None,
-            None,
-            None,
-        )
-    };
-    let rc_local_delete = {
-        let name = CString::new("treecrdt_local_delete").expect("static name");
-        sqlite_create_function_v2(
-            db,
-            name.as_ptr(),
-            2,
-            SQLITE_UTF8 as c_int,
-            null_mut(),
-            Some(treecrdt_local_delete),
-            None,
-            None,
-            None,
-        )
-    };
-    let rc_local_payload = {
-        let name = CString::new("treecrdt_local_payload").expect("static name");
-        sqlite_create_function_v2(
-            db,
-            name.as_ptr(),
-            3,
-            SQLITE_UTF8 as c_int,
-            null_mut(),
-            Some(treecrdt_local_payload),
-            None,
-            None,
-            None,
-        )
-    };
-
-    if rc != SQLITE_OK as c_int
-        || rc_append != SQLITE_OK as c_int
-        || rc_set_doc_id != SQLITE_OK as c_int
-        || rc_doc_id != SQLITE_OK as c_int
-        || rc_ensure_materialized != SQLITE_OK as c_int
-        || rc_oprefs_all != SQLITE_OK as c_int
-        || rc_oprefs_children != SQLITE_OK as c_int
-        || rc_ops_by_oprefs != SQLITE_OK as c_int
-        || rc_since != SQLITE_OK as c_int
-        || rc_local_insert != SQLITE_OK as c_int
-        || rc_local_move != SQLITE_OK as c_int
-        || rc_local_delete != SQLITE_OK as c_int
-        || rc_local_payload != SQLITE_OK as c_int
-    {
-        unsafe {
-            if !pz_err_msg.is_null() {
-                let msg = CString::new("treecrdt extension init failed")
-                    .unwrap_or_else(|_| CString::new("treecrdt init failed").unwrap());
-                *pz_err_msg = msg.into_raw();
-            }
+            treecrdt_ensure_materialized,
+        ),
+        (c"treecrdt_oprefs_all", 0, treecrdt_oprefs_all),
+        (c"treecrdt_oprefs_children", 1, treecrdt_oprefs_children),
+        (c"treecrdt_ops_by_oprefs", 1, treecrdt_ops_by_oprefs),
+        (c"treecrdt_ops_since", -1, treecrdt_ops_since),
+        (c"treecrdt_local_insert", 6, treecrdt_local_insert),
+        (c"treecrdt_local_move", 5, treecrdt_local_move),
+        (c"treecrdt_local_delete", 2, treecrdt_local_delete),
+        (c"treecrdt_local_payload", 3, treecrdt_local_payload),
+    ];
+    for &(name, arity, function) in functions {
+        let rc = register(name, arity, function, 0);
+        if rc != SQLITE_OK as c_int {
+            return rc;
         }
-        return if rc != SQLITE_OK as c_int {
-            rc
-        } else if rc_append != SQLITE_OK as c_int {
-            rc_append
-        } else if rc_set_doc_id != SQLITE_OK as c_int {
-            rc_set_doc_id
-        } else if rc_doc_id != SQLITE_OK as c_int {
-            rc_doc_id
-        } else if rc_ensure_materialized != SQLITE_OK as c_int {
-            rc_ensure_materialized
-        } else if rc_oprefs_all != SQLITE_OK as c_int {
-            rc_oprefs_all
-        } else if rc_oprefs_children != SQLITE_OK as c_int {
-            rc_oprefs_children
-        } else if rc_ops_by_oprefs != SQLITE_OK as c_int {
-            rc_ops_by_oprefs
-        } else if rc_local_insert != SQLITE_OK as c_int {
-            rc_local_insert
-        } else if rc_local_move != SQLITE_OK as c_int {
-            rc_local_move
-        } else if rc_local_delete != SQLITE_OK as c_int {
-            rc_local_delete
-        } else if rc_local_payload != SQLITE_OK as c_int {
-            rc_local_payload
-        } else {
-            rc_since
-        };
     }
-
-    SQLITE_OK as c_int
+    // Database triggers and views must never be able to supply executable projection SQL.
+    register(
+        c"treecrdt_set_payload_projection",
+        1,
+        treecrdt_set_payload_projection,
+        SQLITE_DIRECTONLY as c_int,
+    )
 }
 
 // Keep the init symbol alive in static-link builds even if it appears unreferenced.

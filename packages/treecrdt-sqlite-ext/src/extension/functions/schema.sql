@@ -71,12 +71,6 @@ CREATE INDEX IF NOT EXISTS idx_tree_nodes_parent_order_key_node ON tree_nodes(pa
 CREATE INDEX IF NOT EXISTS idx_tree_nodes_parent_tombstone_order_key_node ON tree_nodes(parent, tombstone, order_key, node);
 CREATE INDEX IF NOT EXISTS idx_oprefs_children_parent_seq ON oprefs_children(parent, seq);
 
--- Only the payload_schema_id persists in meta. The application supplies SQL on each connection.
-CREATE TEMP TABLE IF NOT EXISTS tree_payload_projection (
-  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-  statement TEXT NOT NULL
-);
-
 -- Seed the root only for an empty operation log; preserve existing materialized state.
 INSERT OR IGNORE INTO tree_nodes(node, parent, order_key, tombstone)
 SELECT X'00000000000000000000000000000000', NULL, X'', 0

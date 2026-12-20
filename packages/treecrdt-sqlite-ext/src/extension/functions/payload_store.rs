@@ -18,29 +18,24 @@ pub(super) struct SqlitePayloadStore {
 }
 
 impl SqlitePayloadStore {
-    pub(super) fn prepare(db: *mut sqlite3) -> treecrdt_core::Result<Self> {
-        // A configured database with no connection-local projection returns NULL, not zero rows.
-        let config = LazyStatement::new(
-            db,
-            c"SELECT (SELECT statement FROM temp.tree_payload_projection) FROM meta WHERE key = 'payload_schema_id'",
-        );
-        let stmt = config.get()?;
-        let projection = unsafe {
-            match sqlite_step(stmt) {
+    pub(super) fn prepare(ctx: *mut sqlite3_context) -> treecrdt_core::Result<Self> {
+        let db = sqlite_context_db_handle(ctx);
+        // register_functions owns the projection for the lifetime of this callback.
+        let session = unsafe { &*sqlite_user_data(ctx).cast::<PayloadProjection>() };
+        let projection = if let Some(sql) = session.get() {
+            Some(LazyStatement::new(db, sql.clone()))
+        } else {
+            // A low-level connection can open a configured database without its application.
+            let required =
+                LazyStatement::new(db, c"SELECT 1 FROM meta WHERE key = 'payload_schema_id'");
+            match unsafe { sqlite_step(required.get()?) } {
                 rc if rc == SQLITE_DONE as c_int => None,
                 rc if rc == SQLITE_ROW as c_int => {
-                    let ptr = sqlite_column_text(stmt, 0);
-                    if ptr.is_null() {
-                        return Err(treecrdt_core::Error::Storage(
-                            "application schema must be installed on this connection".into(),
-                        ));
-                    }
-                    Some(LazyStatement::new(
-                        db,
-                        std::ffi::CStr::from_ptr(ptr).to_owned(),
-                    ))
+                    return Err(treecrdt_core::Error::Storage(
+                        "application schema must be installed on this connection".into(),
+                    ));
                 }
-                rc => return Err(sqlite_rc_error(rc, "read payload projection")),
+                rc => return Err(sqlite_rc_error(rc, "read payload schema")),
             }
         };
         Ok(Self {

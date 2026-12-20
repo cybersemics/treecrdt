@@ -85,5 +85,5 @@ async function initializePayloadSchema(
     }
   }
   if (!count) throw new Error('Expected one projection statement');
-  await db.run('INSERT INTO temp.tree_payload_projection VALUES (1, ?1)', [projectionSql]);
+  await db.run('SELECT treecrdt_set_payload_projection(?1)', [projectionSql]);
 }

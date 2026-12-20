@@ -7,7 +7,7 @@ use std::ptr::null;
 #[cfg(feature = "ext-sqlite")]
 pub(super) use sqlite3ext_sys::{
     sqlite3, sqlite3_api_routines, sqlite3_context, sqlite3_stmt, sqlite3_value, SQLITE_BLOB,
-    SQLITE_DONE, SQLITE_ERROR, SQLITE_NULL, SQLITE_OK, SQLITE_ROW, SQLITE_UTF8,
+    SQLITE_DIRECTONLY, SQLITE_DONE, SQLITE_ERROR, SQLITE_NULL, SQLITE_OK, SQLITE_ROW, SQLITE_UTF8,
 };
 
 #[cfg(feature = "static-link")]
@@ -121,6 +121,7 @@ mod ffi {
         pub fn sqlite3_result_int64(ctx: *mut sqlite3_context, value: i64);
         pub fn sqlite3_result_error(ctx: *mut sqlite3_context, msg: *const c_char, n: c_int);
 
+        pub fn sqlite3_user_data(ctx: *mut sqlite3_context) -> *mut c_void;
         pub fn sqlite3_context_db_handle(ctx: *mut sqlite3_context) -> *mut sqlite3;
 
         pub fn sqlite3_column_blob(stmt: *mut sqlite3_stmt, idx: c_int) -> *const c_void;
@@ -134,6 +135,7 @@ mod ffi {
         pub fn sqlite3_auto_extension(xEntryPoint: Option<unsafe extern "C" fn()>) -> c_int;
     }
 
+    pub const SQLITE_DIRECTONLY: c_int = 0x0008_0000;
     pub const SQLITE_DONE: c_int = 101;
     pub const SQLITE_ERROR: c_int = 1;
     pub const SQLITE_OK: c_int = 0;
@@ -145,8 +147,8 @@ mod ffi {
 
 #[cfg(feature = "static-link")]
 pub(super) use ffi::{
-    sqlite3, sqlite3_context, sqlite3_stmt, sqlite3_value, SQLITE_BLOB, SQLITE_DONE, SQLITE_ERROR,
-    SQLITE_NULL, SQLITE_OK, SQLITE_ROW, SQLITE_UTF8,
+    sqlite3, sqlite3_context, sqlite3_stmt, sqlite3_value, SQLITE_BLOB, SQLITE_DIRECTONLY,
+    SQLITE_DONE, SQLITE_ERROR, SQLITE_NULL, SQLITE_OK, SQLITE_ROW, SQLITE_UTF8,
 };
 
 #[cfg(feature = "ext-sqlite")]
@@ -489,6 +491,17 @@ pub(super) fn sqlite_result_error(ctx: *mut sqlite3_context, msg: *const c_char)
     #[cfg(feature = "static-link")]
     unsafe {
         ffi::sqlite3_result_error(ctx, msg, -1);
+    }
+}
+
+pub(super) fn sqlite_user_data(ctx: *mut sqlite3_context) -> *mut c_void {
+    #[cfg(feature = "ext-sqlite")]
+    unsafe {
+        (api().expect("api table").user_data.unwrap())(ctx)
+    }
+    #[cfg(feature = "static-link")]
+    unsafe {
+        ffi::sqlite3_user_data(ctx)
     }
 }
 

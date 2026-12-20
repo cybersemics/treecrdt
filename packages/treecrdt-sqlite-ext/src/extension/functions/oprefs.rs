@@ -87,7 +87,7 @@ pub(super) unsafe extern "C" fn treecrdt_oprefs_children(
     parent.copy_from_slice(unsafe { slice::from_raw_parts(parent_ptr, parent_len) });
 
     let db = sqlite_context_db_handle(ctx);
-    if let Err(rc) = ensure_materialized(db) {
+    if let Err(rc) = ensure_materialized(ctx) {
         sqlite_result_error_code(ctx, rc);
         return;
     }

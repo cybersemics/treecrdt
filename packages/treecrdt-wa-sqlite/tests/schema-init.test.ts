@@ -60,9 +60,12 @@ test('reopening requires the installed schema and binds it before pending replay
 });
 
 test('a configured database rejects writes without its connection-local projection', async () => {
-  const client = await createTreecrdtClient({ docId: 'unbound', payloadSchema });
+  const client = await createTreecrdtClient({ docId: 'unbound' });
   try {
-    await client.runner.exec('DELETE FROM temp.tree_payload_projection');
+    // Model a connection opened before another client configured this database.
+    await client.runner.run("INSERT INTO meta(key, value) VALUES ('payload_schema_id', ?1)", [
+      payloadSchema.id,
+    ]);
     await expect(
       client.local.payload(
         new Uint8Array(32).fill(1),

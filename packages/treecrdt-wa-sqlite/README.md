@@ -125,7 +125,7 @@ const client = await createTreecrdtClient({
 });
 ```
 
-TreeCRDT runs setup once and binds the projection on each connection. Opening a configured database without its schema ID or with a different ID fails. Tabs sharing a worker must supply identical schema IDs and SQL.
+TreeCRDT runs setup once and persists the schema ID. The projection SQL stays in the Rust session for the lifetime of the connection. Each open must supply the matching schema ID and the projection before pending operations can replay. Tabs sharing a worker must supply identical schema IDs and SQL.
 
 The first parameter is the 16-byte node ID. The second is the winning payload bytes or SQL NULL for a clear. Projection, raw payload, and operation-log changes share the materialization transaction. The raw bytes remain available through the tree API.
 

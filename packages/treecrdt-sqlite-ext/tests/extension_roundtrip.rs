@@ -1120,6 +1120,59 @@ fn local_delete_after_move_updates_children_visibility() {
 }
 
 #[test]
+fn payload_projection_is_bound_once_per_connection() {
+    let first = setup_conn();
+    let second = setup_conn();
+    for conn in [&first, &second] {
+        conn.execute_batch(
+            "ALTER TABLE tree_nodes ADD COLUMN title TEXT;
+             INSERT INTO meta(key, value) VALUES ('payload_schema_id', 'notes');",
+        )
+        .unwrap();
+    }
+
+    let bind = |conn: &Connection, sql: &str| {
+        conn.query_row("SELECT treecrdt_set_payload_projection(?1)", [sql], |row| {
+            row.get::<_, i64>(0)
+        })
+    };
+    let plain = "UPDATE tree_nodes SET title = CAST(?2 AS TEXT) WHERE node = ?1";
+    let upper = "UPDATE tree_nodes SET title = upper(?2) WHERE node = ?1";
+    bind(&first, plain).unwrap();
+    bind(&second, upper).unwrap();
+    assert!(bind(&first, upper).is_err());
+
+    let write = |conn: &Connection| {
+        conn.query_row(
+            "SELECT treecrdt_local_payload(X'01', zeroblob(16), CAST('Pear' AS BLOB))",
+            [],
+            |_| Ok(()),
+        )
+        .unwrap();
+        conn.query_row(
+            "SELECT title FROM tree_nodes WHERE node = zeroblob(16)",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(write(&first), "Pear");
+    first.close().unwrap();
+    assert_eq!(write(&second), "PEAR");
+}
+
+#[test]
+fn stored_views_cannot_install_projection_sql() {
+    let conn = setup_conn();
+    conn.execute_batch(
+        "CREATE VIEW configure AS SELECT treecrdt_set_payload_projection('SELECT 1');",
+    )
+    .unwrap();
+    let err = conn.query_row("SELECT * FROM configure", [], |_| Ok(())).unwrap_err();
+    assert!(err.to_string().contains("unsafe use of treecrdt_set_payload_projection"));
+}
+
+#[test]
 fn local_payload_set_and_clear_updates_meta() {
     let conn = setup_conn();
 
