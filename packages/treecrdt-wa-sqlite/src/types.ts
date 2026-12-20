@@ -26,7 +26,6 @@ export type RuntimeMode = 'direct' | 'dedicated-worker' | 'shared-worker';
 /** Trusted application SQL installed before the first materialized write. */
 export type PayloadSchema = {
   id: string;
-  version: number;
   setupSql: string;
   /** A single UPDATE binding ?1 to the node bytes and ?2 to the winning payload or NULL. */
   projectionSql: string;

@@ -892,7 +892,8 @@ where
         }
         nodes.ensure_node(parent)?;
         nodes.ensure_node(node)?;
-        nodes.reparent(node, parent, order_key)?;
+        nodes.detach(node)?;
+        nodes.attach(node, parent, order_key)?;
         Self::update_structural_last_change(nodes, op, node)?;
         Self::update_structural_last_change(nodes, op, parent)?;
         Ok(())
@@ -918,7 +919,8 @@ where
 
         let old_parent = nodes.parent(node)?;
 
-        nodes.reparent(node, new_parent, order_key)?;
+        nodes.detach(node)?;
+        nodes.attach(node, new_parent, order_key)?;
 
         Self::update_structural_last_change(nodes, op, node)?;
         if let Some(old_p) = old_parent {

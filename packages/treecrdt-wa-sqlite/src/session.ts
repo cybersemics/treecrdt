@@ -197,27 +197,20 @@ const createTreecrdtSession = (openDb: SessionOpenFn): TreecrdtSessionOwner => {
   };
 
   const session: TreecrdtSession = {
-    installPayloadSchema: ({ id, version, setupSql, projectionSql }) =>
+    installPayloadSchema: ({ id, setupSql, projectionSql }) =>
       run(async () => {
         const db = ensureDb();
-        if (!id || !Number.isSafeInteger(version) || version < 1 || projectionSql.includes('\0')) {
+        if (!id || [id, setupSql, projectionSql].some((value) => value.includes('\0'))) {
           throw new Error('Invalid payload schema');
         }
         await db.exec('BEGIN IMMEDIATE');
         try {
-          const installed = await db.getText(
-            'SELECT json_array(schema_id, version) FROM tree_app_schema WHERE singleton = 1',
-          );
-          if (installed === null) {
+          const installedId = await db.getText('SELECT schema_id FROM tree_app_schema');
+          if (installedId === null) {
             await db.exec(setupSql);
-            await db.run('INSERT INTO tree_app_schema VALUES (1, ?1, ?2)', [id, version]);
-          } else {
-            const [installedId, installedVersion] = JSON.parse(installed);
-            if (installedId !== id || installedVersion !== version) {
-              throw new Error(
-                `Database uses payload schema ${installedId} version ${installedVersion}`,
-              );
-            }
+            await db.run('INSERT INTO tree_app_schema VALUES (1, ?1)', [id]);
+          } else if (installedId !== id) {
+            throw new Error(`Database uses payload schema ${installedId}`);
           }
           // Compile against the installed columns before accepting the configuration.
           await db.finalize(await db.prepare(projectionSql, { singleStatementParameters: 2 }));
