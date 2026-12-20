@@ -24,7 +24,7 @@ import {
   createTreecrdtEngineLocal,
   createTreecrdtTreeNodes,
 } from '@treecrdt/interface/engine';
-import type { MaterializationListener } from './session.js';
+import type { BackendInitConfig, MaterializationListener } from './session.js';
 import type { RuntimeConnection, RuntimeStrategy } from './runtime/types.js';
 import { resolveBrowserEnvironment } from './runtime/resolve.js';
 import { directRuntimeStrategy, type OpenDbFn } from './runtime/direct.js';
@@ -54,24 +54,21 @@ export async function createBrowserTreecrdtClient(
   opts: ClientOptions,
   openDb: OpenDbFn,
 ): Promise<TreecrdtClient> {
-  const env = resolveBrowserEnvironment(opts);
+  const { runtime, ...config } = resolveBrowserEnvironment(opts);
   return createClientFromBackend(
-    await runtimeStrategies[env.runtime].connect({
-      baseUrl: env.baseUrl,
-      filename: env.filename,
-      storage: env.storage,
-      docId: env.docId,
+    await runtimeStrategies[runtime].connect(
+      { ...config, payloadSchema: opts.payloadSchema },
       openDb,
-    }),
+    ),
   );
 }
 
 /** Direct in-process client with an injected opener (Node entry + unit tests). */
 export async function buildDirectClient(
-  opts: { baseUrl?: string; filename?: string; storage: 'memory' | 'opfs'; docId: string },
+  opts: BackendInitConfig,
   openDb: OpenDbFn,
 ): Promise<TreecrdtClient> {
-  return createClientFromBackend(await directRuntimeStrategy.connect({ ...opts, openDb }));
+  return createClientFromBackend(await directRuntimeStrategy.connect(opts, openDb));
 }
 
 /** Builds the public TreecrdtClient façade over a connected session (local or Comlink). */
@@ -211,7 +208,6 @@ export async function createClientFromBackend(runtime: RuntimeConnection): Promi
     storage,
     docId,
     runner,
-    installPayloadSchema: (schema) => guard(() => session.installPayloadSchema(schema)),
     ops: {
       append: async (op, writeOpts?: WriteOptions) => {
         const outcome = await guard(() => session.operations.append(op));

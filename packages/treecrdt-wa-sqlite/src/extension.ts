@@ -1,15 +1,26 @@
 import type { SqliteRunner } from '@treecrdt/interface/sqlite';
+import type { PayloadSchema } from './types.js';
 
 type WaSqliteModule = {
   _treecrdt_sqlite_init?: (handle: number) => number;
 };
 
 /** Initialize the statically linked TreeCRDT extension on an open wa-sqlite handle. */
-export async function initializeTreecrdtExtension(
+export function initializeTreecrdtExtension(
   module: WaSqliteModule,
   handle: number,
   db: SqliteRunner,
   docId?: string,
+): Promise<void> {
+  return initializeDatabase(module, handle, db, docId);
+}
+
+export async function initializeDatabase(
+  module: WaSqliteModule,
+  handle: number,
+  db: SqliteRunner,
+  docId?: string,
+  client?: { sqlite3: any; payloadSchema?: PayloadSchema },
 ): Promise<void> {
   if (typeof module?._treecrdt_sqlite_init !== 'function') {
     throw new Error('wa-sqlite module does not expose the TreeCRDT extension');
@@ -31,6 +42,7 @@ export async function initializeTreecrdtExtension(
     await db.exec(schema);
     // Pin the ID before releasing the write lock to another opening connection.
     if (docId !== undefined) await db.getText('SELECT treecrdt_set_doc_id(?1)', [docId]);
+    if (client) await initializePayloadSchema(db, client.sqlite3, handle, client.payloadSchema);
     await db.exec('COMMIT');
   } catch (error) {
     try {
@@ -40,4 +52,38 @@ export async function initializeTreecrdtExtension(
     }
     throw error;
   }
+}
+
+async function initializePayloadSchema(
+  db: SqliteRunner,
+  sqlite3: any,
+  handle: number,
+  schema?: PayloadSchema,
+): Promise<void> {
+  const installedId = await db.getText('SELECT schema_id FROM tree_app_schema');
+  if (installedId !== null && installedId !== schema?.id) {
+    throw new Error(`Database uses payload schema ${installedId}`);
+  }
+  if (!schema) return;
+
+  const { id, setupSql, projectionSql } = schema;
+  if (!id || [id, setupSql, projectionSql].some((value) => value.includes('\0'))) {
+    throw new Error('Invalid payload schema');
+  }
+  if (installedId === null) {
+    await db.exec(setupSql);
+    await db.run('INSERT INTO tree_app_schema VALUES (1, ?1)', [id]);
+  }
+
+  // Compile against the installed columns. The scoped iterator finalizes each statement.
+  let count = 0;
+  for await (const stmt of sqlite3.statements(handle, projectionSql)) {
+    count++;
+    if (count > 1) throw new Error('Expected one projection statement');
+    if (sqlite3.bind_parameter_count(stmt) !== 2) {
+      throw new Error('Expected two projection parameters');
+    }
+  }
+  if (!count) throw new Error('Expected one projection statement');
+  await db.run('INSERT INTO temp.tree_payload_projection VALUES (1, ?1)', [projectionSql]);
 }

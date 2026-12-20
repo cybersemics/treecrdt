@@ -8,20 +8,13 @@ import { nodeIdToBytes16, replicaIdToBytes } from '@treecrdt/interface/ids';
 import type { MaterializationEvent, MaterializationOutcome } from '@treecrdt/interface/engine';
 import { createTreecrdtSqliteAdapter } from '@treecrdt/interface/sqlite';
 import * as Comlink from 'comlink';
-import type { OpfsVfsKind } from './opfs.js';
 import { clearOpfsStorage } from './opfs.js';
 import type { OpenTreecrdtDbOptions, OpenTreecrdtDbResult } from './open-core.js';
-import type { Database, PayloadSchema, StorageMode } from './types.js';
+import type { Database, StorageMode } from './types.js';
 
 export type SessionOpenFn = (opts: OpenTreecrdtDbOptions) => Promise<OpenTreecrdtDbResult>;
 
-export type BackendInitConfig = {
-  baseUrl?: string;
-  filename?: string;
-  storage: StorageMode;
-  docId: string;
-  opfsVfs?: OpfsVfsKind;
-};
+export type BackendInitConfig = OpenTreecrdtDbOptions;
 
 export type BackendInitResult = {
   storage: StorageMode;
@@ -60,7 +53,6 @@ export interface TreecrdtSessionTree {
  * Same surface for every runtime; lifecycle lives on TreecrdtConnection.
  */
 export interface TreecrdtSession {
-  installPayloadSchema: (schema: PayloadSchema) => Promise<void>;
   sqlExec: (sql: string) => Promise<void>;
   sqlRun: (sql: string, params?: SqlParam[]) => Promise<void>;
   sqlGetText: (sql: string, params?: SqlParam[]) => Promise<string | null>;
@@ -140,13 +132,7 @@ const createTreecrdtSession = (openDb: SessionOpenFn): TreecrdtSessionOwner => {
   const open = (config: BackendInitConfig): Promise<BackendInitResult> =>
     run(async () => {
       await closeDbUnlocked();
-      const opened = await openDb({
-        baseUrl: config.baseUrl,
-        filename: config.filename,
-        storage: config.storage,
-        docId: config.docId,
-        opfsVfs: config.opfsVfs,
-      });
+      const opened = await openDb(config);
       db = opened.db;
       // CRDT SQL mapping lives on the session; open only returns a Database (SqliteRunner).
       api = createTreecrdtSqliteAdapter(opened.db, {
@@ -197,32 +183,6 @@ const createTreecrdtSession = (openDb: SessionOpenFn): TreecrdtSessionOwner => {
   };
 
   const session: TreecrdtSession = {
-    installPayloadSchema: ({ id, setupSql, projectionSql }) =>
-      run(async () => {
-        const db = ensureDb();
-        if (!id || [id, setupSql, projectionSql].some((value) => value.includes('\0'))) {
-          throw new Error('Invalid payload schema');
-        }
-        await db.exec('BEGIN IMMEDIATE');
-        try {
-          const installedId = await db.getText('SELECT schema_id FROM tree_app_schema');
-          if (installedId === null) {
-            await db.exec(setupSql);
-            await db.run('INSERT INTO tree_app_schema VALUES (1, ?1)', [id]);
-          } else if (installedId !== id) {
-            throw new Error(`Database uses payload schema ${installedId}`);
-          }
-          // Compile against the installed columns before accepting the configuration.
-          await db.finalize(await db.prepare(projectionSql, { singleStatementParameters: 2 }));
-          await db.run('INSERT OR REPLACE INTO temp.tree_payload_projection VALUES (1, ?1)', [
-            projectionSql,
-          ]);
-          await db.exec('COMMIT');
-        } catch (error) {
-          await db.exec('ROLLBACK');
-          throw error;
-        }
-      }),
     sqlExec: (sql) =>
       run(async () => {
         await ensureDb().exec(sql);

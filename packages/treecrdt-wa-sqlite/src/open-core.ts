@@ -1,7 +1,7 @@
 import { createOpfsVfs, OPFS_CONNECTION_PRAGMAS, type OpfsVfsKind } from './opfs.js';
 import { createDatabase } from './db.js';
-import type { Database } from './types.js';
-import { initializeTreecrdtExtension } from './extension.js';
+import type { Database, PayloadSchema } from './types.js';
+import { initializeDatabase } from './extension.js';
 
 export type OpenTreecrdtDbOptions = {
   baseUrl?: string;
@@ -9,6 +9,7 @@ export type OpenTreecrdtDbOptions = {
   storage: 'memory' | 'opfs';
   docId: string;
   opfsVfs?: OpfsVfsKind;
+  payloadSchema?: PayloadSchema;
 };
 
 export type OpenTreecrdtDbResult = {
@@ -30,7 +31,10 @@ async function initializeOpenedDatabase(
   try {
     db = createDatabase(sqlite3, handle);
     if (opts.storage === 'opfs') await db.exec(OPFS_CONNECTION_PRAGMAS);
-    await initializeTreecrdtExtension(module, handle, db, opts.docId);
+    await initializeDatabase(module, handle, db, opts.docId, {
+      sqlite3,
+      payloadSchema: opts.payloadSchema,
+    });
     return db;
   } catch (error) {
     try {

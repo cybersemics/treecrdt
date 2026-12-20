@@ -30,6 +30,39 @@ test('createTreecrdtClient smoke: insert and read in Node', async () => {
   }
 });
 
+test('the configured projection follows committed local writes and clears', async () => {
+  const client = await createTreecrdtClient({
+    docId: 'projected-notes',
+    payloadSchema: {
+      id: 'notes',
+      setupSql: 'ALTER TABLE tree_nodes ADD COLUMN title TEXT',
+      projectionSql:
+        "UPDATE tree_nodes SET title = json_extract(CAST(?2 AS TEXT), '$.title') WHERE node = ?1",
+    },
+  });
+  try {
+    const title = () =>
+      client.runner.getText('SELECT title FROM tree_nodes WHERE node = zeroblob(16)');
+    const payload = new TextEncoder().encode('{"title":"Apple"}');
+    await client.local.payload(replica, root, payload);
+    expect(await title()).toBe('Apple');
+
+    await expect(
+      client.local.payload(replica, root, new TextEncoder().encode('invalid JSON')),
+    ).rejects.toThrow();
+    expect(await title()).toBe('Apple');
+    expect(await client.tree.root.payload()).toEqual(payload);
+    expect(await client.ops.all()).toHaveLength(1);
+
+    await client.local.payload(replica, root, null);
+    expect(
+      await client.runner.getText('SELECT title IS NULL FROM tree_nodes WHERE node = zeroblob(16)'),
+    ).toBe('1');
+  } finally {
+    await client.close();
+  }
+});
+
 test('createTreecrdtClient accepts cross-realm typed array payloads in Node', async () => {
   const client = await createWaEngine({ docId: 'wa-sqlite-node-cross-realm-payload' });
   const payload = vm.runInNewContext('new Uint8Array([1, 2, 3])') as Uint8Array;

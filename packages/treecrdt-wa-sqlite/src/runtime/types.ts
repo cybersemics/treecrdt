@@ -1,6 +1,7 @@
 import type { Remote } from 'comlink';
 import type { TreecrdtConnection } from '../connection.js';
 import type {
+  BackendInitConfig,
   TreecrdtSession,
   TreecrdtSessionOperations,
   TreecrdtSessionTree,
@@ -40,15 +41,7 @@ export type RuntimeConnection = {
   dispose: () => Promise<void>;
 };
 
-export type ResolvedClientOptions = {
-  baseUrl?: string;
-  filename?: string;
-  storage: StorageMode;
-  docId: string;
-  openDb: OpenDbFn;
-};
-
 export type RuntimeStrategy = {
   readonly runtime: RuntimeMode;
-  connect(opts: ResolvedClientOptions): Promise<RuntimeConnection>;
+  connect(config: BackendInitConfig, openDb: OpenDbFn): Promise<RuntimeConnection>;
 };

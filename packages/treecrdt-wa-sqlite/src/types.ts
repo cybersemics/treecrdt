@@ -11,7 +11,7 @@ import type { SqliteRunner } from '@treecrdt/interface/sqlite';
  * Pass directly to createTreecrdtSqliteAdapter — no runner wrapper.
  */
 export type Database = {
-  prepare(sql: string, options?: { singleStatementParameters: number }): Promise<number> | number;
+  prepare(sql: string): Promise<number> | number;
   bind(stmt: number, index: number, value: unknown): Promise<void> | void;
   step(stmt: number): Promise<number> | number;
   column_text(stmt: number, index: number): Promise<string> | string;
@@ -23,7 +23,7 @@ export type StorageMode = 'memory' | 'opfs';
 export type ClientMode = 'direct' | 'worker';
 export type RuntimeMode = 'direct' | 'dedicated-worker' | 'shared-worker';
 
-/** Trusted application SQL installed before the first materialized write. */
+/** Trusted application SQL for projecting winning payloads into SQLite columns. */
 export type PayloadSchema = {
   id: string;
   setupSql: string;
@@ -37,7 +37,6 @@ export type TreecrdtClient = TreecrdtEngine &
     runtime: RuntimeMode;
     storage: StorageMode;
     runner: SqliteRunner;
-    installPayloadSchema: (schema: PayloadSchema) => Promise<void>;
     tree: Required<Pick<TreecrdtEngineTree, 'changedSince' | 'read'>>;
     drop: () => Promise<void>;
   };
@@ -45,6 +44,8 @@ export type TreecrdtClient = TreecrdtEngine &
 export type ClientOptions = {
   /** Stable logical document identity used by CRDT operations and sync; cannot be detected. */
   docId: string;
+  /** Provide on every open. Setup runs once and the projection binds per connection. */
+  payloadSchema?: PayloadSchema;
   /** true → durable OPFS storage (throws when OPFS is unavailable); false/omitted → in-memory. */
   persistent?: boolean;
   /** OPFS database filename override; used only when persistent is true. */

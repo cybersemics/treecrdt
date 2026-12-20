@@ -2,38 +2,69 @@ import { expect, test, vi } from 'vitest';
 import { loadWaSqliteNode } from '../dist/node/load-wa-sqlite.js';
 import { createDatabase } from '../src/db.js';
 import { openTreecrdtDbWithLoader } from '../src/open-core.js';
-import createTreecrdtSession from '../src/session.js';
+import { buildDirectClient } from '../src/client.js';
+import type { PayloadSchema } from '../src/types.js';
 
-test('reopening binds the payload projection without repeating setup', async () => {
+const payloadSchema = {
+  id: 'notes',
+  setupSql: 'ALTER TABLE tree_nodes ADD COLUMN title TEXT',
+  projectionSql: 'UPDATE tree_nodes SET title = CAST(?2 AS TEXT) WHERE node = ?1',
+};
+
+test('reopening requires the installed schema and binds it without repeating setup', async () => {
   const loaded = await loadWaSqliteNode();
   const open = loaded.sqlite3.open_v2.bind(loaded.sqlite3);
   vi.spyOn(loaded.sqlite3, 'open_v2').mockImplementation(() => open('/projection.db'));
-  const owner = createTreecrdtSession((opts) => openTreecrdtDbWithLoader(opts, async () => loaded));
-  const { session } = owner;
-  const config = { storage: 'memory', docId: 'projection' } as const;
-  const schema = {
-    id: 'notes',
-    setupSql: 'ALTER TABLE tree_nodes ADD COLUMN title TEXT',
-    projectionSql: 'UPDATE tree_nodes SET title = CAST(?2 AS TEXT) WHERE node = ?1',
-  };
+  const connect = (schema?: PayloadSchema) =>
+    buildDirectClient({ storage: 'memory', docId: 'projection', payloadSchema: schema }, (opts) =>
+      openTreecrdtDbWithLoader(opts, async () => loaded),
+    );
+
+  const original = await connect(payloadSchema);
+  await original.close();
+  await expect(connect()).rejects.toThrow('Database uses payload schema notes');
+  await expect(connect({ ...payloadSchema, id: 'other' })).rejects.toThrow(
+    'Database uses payload schema notes',
+  );
+
+  const client = await connect(payloadSchema);
   try {
-    await owner.open(config);
-    await session.installPayloadSchema(schema);
-    await owner.open(config);
-    await expect(session.installPayloadSchema({ ...schema, id: 'other' })).rejects.toThrow(
-      'Database uses payload schema notes',
-    );
-    await session.installPayloadSchema(schema);
-    await session.operations.append({
+    await client.ops.append({
       meta: { id: { replica: new Uint8Array(32).fill(1), counter: 1 }, lamport: 1 },
-      kind: { type: 'payload', node: '0'.repeat(32), payload: new TextEncoder().encode('Apple') },
+      kind: {
+        type: 'payload',
+        node: client.tree.root.id,
+        payload: new TextEncoder().encode('Apple'),
+      },
     });
-    expect(await session.sqlGetText('SELECT title FROM tree_nodes WHERE node = zeroblob(16)')).toBe(
-      'Apple',
-    );
+    expect(
+      await client.runner.getText('SELECT title FROM tree_nodes WHERE node = zeroblob(16)'),
+    ).toBe('Apple');
   } finally {
-    await owner.closeDb();
+    await client.close();
   }
+});
+
+test('invalid projection rolls back setup and releases the handle for a retry', async () => {
+  const loaded = await loadWaSqliteNode();
+  const open = loaded.sqlite3.open_v2.bind(loaded.sqlite3);
+  vi.spyOn(loaded.sqlite3, 'open_v2').mockImplementation(() => open('/retry.db'));
+  const close = vi.spyOn(loaded.sqlite3, 'close');
+  const connect = (projectionSql: string, id = payloadSchema.id) =>
+    openTreecrdtDbWithLoader(
+      { storage: 'memory', docId: 'retry', payloadSchema: { ...payloadSchema, id, projectionSql } },
+      async () => loaded,
+    );
+
+  await expect(connect('UPDATE tree_nodes SET title = ?1')).rejects.toThrow(
+    'two projection parameters',
+  );
+  await expect(connect(payloadSchema.projectionSql + '; SELECT 1')).rejects.toThrow(
+    'one projection statement',
+  );
+  expect(close).toHaveBeenCalledTimes(2);
+  const { db } = await connect(payloadSchema.projectionSql, 'corrected');
+  await db.close?.();
 });
 
 test('registration provides schema SQL without creating tables', async () => {

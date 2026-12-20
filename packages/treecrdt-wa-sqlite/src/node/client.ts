@@ -13,7 +13,9 @@ export async function createTreecrdtClient(opts: ClientOptions): Promise<Treecrd
       'persistent storage is not supported on Node; use @treecrdt/sqlite-node for file persistence',
     );
   }
-  return buildDirectClient({ storage: 'memory', docId }, (openOptions) =>
-    openTreecrdtDbWithLoader(openOptions, () => loadWaSqliteNode(openOptions.baseUrl)),
+  return buildDirectClient(
+    { storage: 'memory', docId, payloadSchema: opts.payloadSchema },
+    (openOptions) =>
+      openTreecrdtDbWithLoader(openOptions, () => loadWaSqliteNode(openOptions.baseUrl)),
   );
 }
