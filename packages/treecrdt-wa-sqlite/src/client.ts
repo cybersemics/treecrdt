@@ -1,6 +1,7 @@
 import * as Comlink from 'comlink';
 import type { Operation, ReplicaId } from '@treecrdt/interface';
 import {
+  appendSqliteChunks,
   createTreecrdtSqliteChangedSince,
   createTreecrdtSqliteMaterializationCursors,
   createTreecrdtSqliteRead,
@@ -14,11 +15,7 @@ import {
   type TreecrdtSqliteWriter,
 } from '@treecrdt/interface/sqlite';
 import { bytesToHex, nodeIdFromBytes16, replicaIdToBytes } from '@treecrdt/interface/ids';
-import type {
-  LocalWriteOptions,
-  MaterializationOutcome,
-  WriteOptions,
-} from '@treecrdt/interface/engine';
+import type { LocalWriteOptions, WriteOptions } from '@treecrdt/interface/engine';
 import {
   createDurableMaterialization,
   createTreecrdtEngineLocal,
@@ -135,23 +132,13 @@ export async function createClientFromBackend(runtime: RuntimeConnection): Promi
     return next;
   };
 
-  const appendMany = async (operations: Operation[], writeOpts?: WriteOptions) => {
-    if (operations.length <= APPEND_MANY_CHUNK_SIZE) {
-      const outcome = await guard(() => session.operations.appendMany(operations));
-      materialized.emitOutcome(outcome, writeOpts?.writeId);
-      return;
-    }
-
-    const outcomes: MaterializationOutcome[] = [];
-    for (let start = 0; start < operations.length; start += APPEND_MANY_CHUNK_SIZE) {
-      outcomes.push(
-        await guard(() =>
-          session.operations.appendMany(operations.slice(start, start + APPEND_MANY_CHUNK_SIZE)),
-        ),
-      );
-    }
-    materialized.emitOutcome(mergeMaterializationOutcomes(outcomes), writeOpts?.writeId);
-  };
+  const appendMany = (operations: Operation[], writeOpts?: WriteOptions) =>
+    appendSqliteChunks(
+      operations,
+      (chunk) => guard(() => session.operations.appendMany(chunk)),
+      (outcome) => materialized.emitOutcome(outcome, writeOpts?.writeId),
+      APPEND_MANY_CHUNK_SIZE,
+    );
 
   const localEngine = createTreecrdtEngineLocal({
     insert: (
@@ -312,12 +299,4 @@ export async function createClientFromBackend(runtime: RuntimeConnection): Promi
 
 function toBytes(bytes: Uint8Array | number[]): Uint8Array {
   return bytes instanceof Uint8Array ? bytes : Uint8Array.from(bytes);
-}
-
-function mergeMaterializationOutcomes(outcomes: MaterializationOutcome[]): MaterializationOutcome {
-  const last = outcomes[outcomes.length - 1];
-  return {
-    headSeq: last?.headSeq ?? 0,
-    changes: outcomes.flatMap((outcome) => outcome.changes),
-  };
 }

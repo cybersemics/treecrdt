@@ -125,19 +125,12 @@ impl MaterializationConformanceHarness for PgConformanceHarness {
         ops.iter().map(|op| op.meta.id.counter).collect()
     }
 
-    fn op_kinds_for_parent(&self, parent: NodeId) -> Vec<String> {
+    fn assert_parent_ops_include(&self, parent: NodeId, expected: &[Operation]) {
         let refs = list_op_refs_children(&self.client, &self.doc_id, parent).unwrap();
-        let ops = get_ops_by_op_refs(&self.client, &self.doc_id, &refs).unwrap();
-        ops.iter()
-            .map(|op| match op.kind {
-                treecrdt_core::OperationKind::Insert { .. } => "insert",
-                treecrdt_core::OperationKind::Move { .. } => "move",
-                treecrdt_core::OperationKind::Delete { .. } => "delete",
-                treecrdt_core::OperationKind::Tombstone { .. } => "tombstone",
-                treecrdt_core::OperationKind::Payload { .. } => "payload",
-            })
-            .map(str::to_string)
-            .collect()
+        let stored = get_ops_by_op_refs(&self.client, &self.doc_id, &refs).unwrap();
+        for op in expected {
+            assert!(stored.contains(op), "missing operation {op:?}");
+        }
     }
 }
 
@@ -190,6 +183,14 @@ fn postgres_backend_append_batch_materializes_only_inserted_ops() {
         return;
     };
     materialization_conformance::append_batch_materializes_only_inserted_ops(&harness);
+}
+
+#[test]
+fn replay_preserves_empty_payload_on_intermediate_parent() {
+    let Some(harness) = setup_conformance_harness() else {
+        return;
+    };
+    materialization_conformance::replay_preserves_empty_payload_on_intermediate_parent(&harness);
 }
 
 #[test]
