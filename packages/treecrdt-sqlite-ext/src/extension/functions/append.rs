@@ -135,7 +135,12 @@ pub(super) unsafe extern "C" fn treecrdt_append_op(
         payload,
     };
 
-    match append_ops_impl(db, &doc_id, "treecrdt_append_op", std::slice::from_ref(&op)) {
+    match append_ops_impl(
+        ctx,
+        &doc_id,
+        "treecrdt_append_op",
+        std::slice::from_ref(&op),
+    ) {
         Ok(outcome) => sqlite_result_json(ctx, &json_outcome_from_core(&outcome)),
         Err(rc) => sqlite_result_error_code(ctx, rc),
     }
@@ -255,7 +260,7 @@ pub(super) unsafe extern "C" fn treecrdt_append_ops(
         }
     }
 
-    match append_ops_impl(db, &doc_id, "treecrdt_append_ops", &ops) {
+    match append_ops_impl(ctx, &doc_id, "treecrdt_append_ops", &ops) {
         Ok(outcome) => sqlite_result_json(ctx, &json_outcome_from_core(&outcome)),
         Err(rc) => sqlite_result_error_code(ctx, rc),
     }

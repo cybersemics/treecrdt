@@ -15,13 +15,6 @@ type SharedWorkerGlobal = typeof globalThis & {
   onconnect: ((ev: MessageEvent) => void) | null;
 };
 
-type StoredConfig = {
-  baseUrl: string;
-  requestedFilename: string;
-  requestedStorage: 'memory' | 'opfs';
-  docId: string;
-};
-
 type SharedPortConnection = TreecrdtConnection & {
   detachListener: () => void;
 };
@@ -78,39 +71,48 @@ const createSharedConnection = (host: SharedConnectionHost): SharedPortConnectio
 const createSharedWorkerHost = () => {
   const owner = createTreecrdtSession(openTreecrdtDb);
   const ports = new Set<SharedPortConnection>();
-  let storedConfig: StoredConfig | null = null;
-  let initResult: BackendInitResult | null = null;
+  let active: { config: BackendInitConfig; result: Promise<BackendInitResult> } | undefined;
 
-  /** Join an existing session or open once; rejects mismatched configs. */
+  /** Reserve the session before awaiting open so concurrent tabs join the same initialization. */
   const init = async (config: BackendInitConfig): Promise<BackendInitResult> => {
-    const requestedFilename =
-      config.storage === 'opfs' ? (config.filename ?? '/treecrdt.db') : ':memory:';
-    if (storedConfig && initResult) {
-      const cfg = storedConfig;
+    const requested = {
+      ...config,
+      baseUrl: config.baseUrl ?? '/',
+      filename: config.storage === 'opfs' ? (config.filename ?? '/treecrdt.db') : ':memory:',
+    };
+    if (active) {
+      const current = active.config;
       if (
-        cfg.baseUrl !== (config.baseUrl ?? '/') ||
-        cfg.requestedFilename !== requestedFilename ||
-        cfg.requestedStorage !== config.storage ||
-        cfg.docId !== config.docId
+        current.baseUrl !== requested.baseUrl ||
+        current.filename !== requested.filename ||
+        current.storage !== requested.storage ||
+        current.docId !== requested.docId
       ) {
         throw new Error('shared worker already initialized with a different TreeCRDT database');
       }
-      return initResult;
+      const installed = current.payloadSchema;
+      const incoming = requested.payloadSchema;
+      if (
+        installed?.id !== incoming?.id ||
+        installed?.setupSql !== incoming?.setupSql ||
+        installed?.projectionSql !== incoming?.projectionSql
+      ) {
+        throw new Error('shared worker already initialized with a different payload schema');
+      }
+      return active.result;
     }
 
-    const result = await owner.open({
-      ...config,
-      baseUrl: config.baseUrl ?? '/',
+    const result = owner.open({
+      ...requested,
       opfsVfs: config.storage === 'opfs' ? 'any-context' : undefined,
     });
-    storedConfig = {
-      baseUrl: config.baseUrl ?? '/',
-      requestedFilename,
-      requestedStorage: config.storage,
-      docId: config.docId,
-    };
-    initResult = result;
-    return result;
+    active = { config: requested, result };
+    try {
+      return await result;
+    } catch (error) {
+      if (active?.result === result) active = undefined;
+      throw error;
+    }
   };
 
   /** Detach a port; close the session when the last port leaves. */
@@ -118,8 +120,7 @@ const createSharedWorkerHost = () => {
     ports.delete(endpoint);
     endpoint.detachListener();
     if (ports.size > 0) return;
-    storedConfig = null;
-    initResult = null;
+    active = undefined;
     await owner.closeDb();
   };
 
@@ -127,8 +128,7 @@ const createSharedWorkerHost = () => {
   const dropPort = async (endpoint: SharedPortConnection): Promise<void> => {
     ports.delete(endpoint);
     endpoint.detachListener();
-    storedConfig = null;
-    initResult = null;
+    active = undefined;
     await owner.dropStorage();
   };
 

@@ -28,7 +28,7 @@ OPFS VFSs support only with exclusive locking: a connection that opens one must 
 
 ## Browser usage
 
-Use `createTreecrdtClient()` with a required `docId` and optional `persistent`, `filename`, and `crossTab` options. Browser apps should use `@treecrdt/wa-sqlite/vite-plugin` to copy the JS assets into `public/wa-sqlite/` (asset URLs resolve from Vite's `BASE_URL`). Vite includes the imported WASM in its asset graph and emits it with a content hash.
+Use `createTreecrdtClient()` with a required `docId` and optional `persistent`, `filename`, `crossTab`, and `payloadSchema` options. Browser apps should use `@treecrdt/wa-sqlite/vite-plugin` to copy the JS assets into `public/wa-sqlite/` (asset URLs resolve from Vite's `BASE_URL`). Vite includes the imported WASM in its asset graph and emits it with a content hash.
 
 ```ts
 import { createTreecrdtClient } from '@treecrdt/wa-sqlite';
@@ -109,6 +109,27 @@ if (node) {
 ```
 
 A loaded node holds, as values, what a `tree.node(id)` handle's methods would read, with ids in place of handles. Unlike a handle it does not change afterwards: `headSeq` is the head of the state the read saw, as `changedSince` reports it. Nodes are keyed by the ids as given.
+
+### Querying projected payloads
+
+Pass trusted application SQL as `payloadSchema` when creating a fresh database and on each reopen. The client is ready to write and sync when creation resolves.
+
+```ts
+const client = await createTreecrdtClient({
+  docId: 'notebook',
+  payloadSchema: {
+    id: 'notes',
+    setupSql: 'ALTER TABLE tree_nodes ADD COLUMN title TEXT',
+    projectionSql: "UPDATE tree_nodes SET title = json_extract(CAST(?2 AS TEXT), '$.title') WHERE node = ?1",
+  },
+});
+```
+
+TreeCRDT runs setup once and persists the schema ID. The projection SQL stays in the Rust session for the lifetime of the connection. Each open must supply the matching schema ID and the projection before pending operations can replay. Tabs sharing a worker must supply identical schema IDs and SQL.
+
+The first parameter is the 16-byte node ID. The second is the winning payload bytes or SQL NULL for a clear. Projection, raw payload, and operation-log changes share the materialization transaction. The raw bytes remain available through the tree API.
+
+Projected values can include nodes hidden by a deleted ancestor. For live occurrences, check that each match has a path to the root through non-tombstoned nodes. To include any pending replay before a direct SQL read, first await `client.runner.run('SELECT treecrdt_ensure_materialized()')`.
 
 ### Keeping derived data in step
 

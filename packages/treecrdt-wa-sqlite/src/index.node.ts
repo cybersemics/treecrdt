@@ -2,6 +2,7 @@ export type {
   ClientMode,
   ClientOptions,
   Database,
+  PayloadSchema,
   RuntimeMode,
   StorageMode,
   TreecrdtClient,

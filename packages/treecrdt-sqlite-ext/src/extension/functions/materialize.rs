@@ -243,11 +243,12 @@ fn append_op_to_operation(op: &AppendOp) -> Result<treecrdt_core::Operation, c_i
 }
 
 fn materialize_inserted_ops(
-    db: *mut sqlite3,
+    ctx: *mut sqlite3_context,
     doc_id: &[u8],
     meta: &dyn MaterializationCursor,
     ops: Vec<treecrdt_core::Operation>,
 ) -> Result<treecrdt_core::IncrementalApplyResult, c_int> {
+    let db = sqlite_context_db_handle(ctx);
     use treecrdt_core::{
         materialize_persisted_remote_ops_with_delta, LamportClock, PersistedRemoteStores, ReplicaId,
     };
@@ -258,7 +259,7 @@ fn materialize_inserted_ops(
             replica_id: ReplicaId::new(b"sqlite-ext"),
             clock: LamportClock::default(),
             nodes: SqliteNodeStore::prepare(db).map_err(|_| SQLITE_ERROR as c_int)?,
-            payloads: SqlitePayloadStore::prepare(db).map_err(|_| SQLITE_ERROR as c_int)?,
+            payloads: SqlitePayloadStore::prepare(ctx).map_err(|_| SQLITE_ERROR as c_int)?,
             index: SqliteParentOpIndex::prepare(db, doc_id.to_vec())
                 .map_err(|_| SQLITE_ERROR as c_int)?,
         },
@@ -271,12 +272,15 @@ fn materialize_inserted_ops(
     .map_err(|_| SQLITE_ERROR as c_int)
 }
 
-pub(super) fn ensure_materialized(db: *mut sqlite3) -> Result<MaterializationOutcome, c_int> {
+pub(super) fn ensure_materialized(
+    ctx: *mut sqlite3_context,
+) -> Result<MaterializationOutcome, c_int> {
+    let db = sqlite_context_db_handle(ctx);
     let meta = load_tree_meta(db)?;
     if meta.state().replay_from.is_none() {
         return Ok(MaterializationOutcome::empty(meta.state().head_seq()));
     }
-    catch_up_materialized_from_frontier(db)
+    catch_up_materialized_from_frontier(ctx)
 }
 
 pub(super) unsafe extern "C" fn treecrdt_ensure_materialized(
@@ -292,14 +296,16 @@ pub(super) unsafe extern "C" fn treecrdt_ensure_materialized(
         return;
     }
 
-    let db = sqlite_context_db_handle(ctx);
-    match ensure_materialized(db) {
+    match ensure_materialized(ctx) {
         Ok(outcome) => sqlite_result_json(ctx, &json_outcome_from_core(&outcome)),
         Err(rc) => sqlite_result_error_code(ctx, rc),
     }
 }
 
-fn catch_up_materialized_from_frontier(db: *mut sqlite3) -> Result<MaterializationOutcome, c_int> {
+fn catch_up_materialized_from_frontier(
+    ctx: *mut sqlite3_context,
+) -> Result<MaterializationOutcome, c_int> {
+    let db = sqlite_context_db_handle(ctx);
     let begin = CString::new("SAVEPOINT treecrdt_materialize").expect("static");
     let commit = CString::new("RELEASE treecrdt_materialize").expect("static");
     let rollback = CString::new("ROLLBACK TO treecrdt_materialize; RELEASE treecrdt_materialize")
@@ -329,7 +335,7 @@ fn catch_up_materialized_from_frontier(db: *mut sqlite3) -> Result<Materializati
             return Err(SQLITE_ERROR as c_int);
         }
     };
-    let payloads = match SqlitePayloadStore::prepare(db) {
+    let payloads = match SqlitePayloadStore::prepare(ctx) {
         Ok(store) => store,
         Err(_) => {
             sqlite_exec(db, rollback.as_ptr(), None, null_mut(), null_mut());
@@ -382,11 +388,12 @@ fn catch_up_materialized_from_frontier(db: *mut sqlite3) -> Result<Materializati
 }
 
 pub(super) fn append_ops_impl(
-    db: *mut sqlite3,
+    ctx: *mut sqlite3_context,
     doc_id: &[u8],
     savepoint_name: &str,
     ops: &[AppendOp],
 ) -> Result<MaterializationOutcome, c_int> {
+    let db = sqlite_context_db_handle(ctx);
     if ops.is_empty() {
         let meta = load_tree_meta(db)?;
         return Ok(MaterializationOutcome::empty(meta.state().head_seq()));
@@ -428,14 +435,18 @@ pub(super) fn append_ops_impl(
             inserted_ops.push(operation);
         }
     }
+    let payloads = match SqlitePayloadStore::prepare(ctx) {
+        Ok(store) => store,
+        Err(_) => {
+            sqlite_exec(db, rollback.as_ptr(), None, null_mut(), null_mut());
+            return Err(SQLITE_ERROR as c_int);
+        }
+    };
     let apply_result = match orchestrate_persisted_remote_append(
         &meta,
         inserted_ops,
-        {
-            let payloads = SqlitePayloadStore::prepare(db).map_err(|_| SQLITE_ERROR as c_int)?;
-            move |node| payloads.last_writer(node).map_err(sqlite_err_from_core)
-        },
-        |meta, inserted| materialize_inserted_ops(db, doc_id, meta, inserted),
+        move |node| payloads.last_writer(node).map_err(sqlite_err_from_core),
+        |meta, inserted| materialize_inserted_ops(ctx, doc_id, meta, inserted),
         |head| update_tree_meta_head(db, Some(head)),
         |frontier| set_tree_meta_replay_frontier(db, frontier),
         || Ok(load_tree_meta(db)?.0),
@@ -447,7 +458,8 @@ pub(super) fn append_ops_impl(
                     replica_id: ReplicaId::new(b"sqlite-ext"),
                     clock: LamportClock::default(),
                     nodes: SqliteNodeStore::prepare(db).map_err(|_| SQLITE_ERROR as c_int)?,
-                    payloads: SqlitePayloadStore::prepare(db).map_err(|_| SQLITE_ERROR as c_int)?,
+                    payloads: SqlitePayloadStore::prepare(ctx)
+                        .map_err(|_| SQLITE_ERROR as c_int)?,
                     index: SqliteParentOpIndex::prepare(db, doc_id.to_vec())
                         .map_err(|_| SQLITE_ERROR as c_int)?,
                 },
@@ -464,7 +476,8 @@ pub(super) fn append_ops_impl(
                     replica_id: ReplicaId::new(b"sqlite-ext"),
                     clock: LamportClock::default(),
                     nodes: SqliteNodeStore::prepare(db).map_err(|_| SQLITE_ERROR as c_int)?,
-                    payloads: SqlitePayloadStore::prepare(db).map_err(|_| SQLITE_ERROR as c_int)?,
+                    payloads: SqlitePayloadStore::prepare(ctx)
+                        .map_err(|_| SQLITE_ERROR as c_int)?,
                     index: SqliteParentOpIndex::prepare(db, doc_id.to_vec())
                         .map_err(|_| SQLITE_ERROR as c_int)?,
                 },

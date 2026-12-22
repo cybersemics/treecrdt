@@ -23,6 +23,14 @@ export type StorageMode = 'memory' | 'opfs';
 export type ClientMode = 'direct' | 'worker';
 export type RuntimeMode = 'direct' | 'dedicated-worker' | 'shared-worker';
 
+/** Trusted application SQL for projecting winning payloads into SQLite columns. */
+export type PayloadSchema = {
+  id: string;
+  setupSql: string;
+  /** A single UPDATE binding ?1 to the node bytes and ?2 to the winning payload or NULL. */
+  projectionSql: string;
+};
+
 export type TreecrdtClient = TreecrdtEngine &
   Required<Pick<TreecrdtEngine, 'onMaterializedDurable'>> & {
     mode: ClientMode;
@@ -36,6 +44,8 @@ export type TreecrdtClient = TreecrdtEngine &
 export type ClientOptions = {
   /** Stable logical document identity used by CRDT operations and sync; cannot be detected. */
   docId: string;
+  /** Provide on every open. Setup runs once and the projection binds per connection. */
+  payloadSchema?: PayloadSchema;
   /** true → durable OPFS storage (throws when OPFS is unavailable); false/omitted → in-memory. */
   persistent?: boolean;
   /** OPFS database filename override; used only when persistent is true. */

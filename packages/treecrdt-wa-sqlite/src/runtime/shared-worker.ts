@@ -1,17 +1,12 @@
 import * as Comlink from 'comlink';
 import type { BackendInitConfig, BackendInitResult } from '../session.js';
-import type {
-  RemoteTreecrdtConnection,
-  ResolvedClientOptions,
-  RuntimeConnection,
-  RuntimeStrategy,
-} from './types.js';
+import type { RemoteTreecrdtConnection, RuntimeConnection, RuntimeStrategy } from './types.js';
 
 export const sharedWorkerStrategy: RuntimeStrategy = {
   runtime: 'shared-worker',
 
-  async connect(opts: ResolvedClientOptions): Promise<RuntimeConnection> {
-    const name = `treecrdt:${opts.docId}:${opts.filename ?? ':memory:'}`;
+  async connect(config: BackendInitConfig): Promise<RuntimeConnection> {
+    const name = `treecrdt:${config.docId}:${config.filename ?? ':memory:'}`;
     const sharedWorker = new SharedWorker(
       new URL('../shared-worker.js', import.meta.url),
       /* @vite-ignore */ { name, type: 'module' } as WorkerOptions & { name: string },
@@ -30,16 +25,9 @@ export const sharedWorkerStrategy: RuntimeStrategy = {
       port.close();
     };
 
-    const initConfig: BackendInitConfig = {
-      baseUrl: opts.baseUrl ?? '/',
-      filename: opts.filename,
-      storage: opts.storage,
-      docId: opts.docId,
-    };
-
     let initResult: BackendInitResult;
     try {
-      initResult = await connection.init(initConfig);
+      initResult = await connection.init(config);
     } catch (error) {
       try {
         await connection.close();
@@ -57,7 +45,7 @@ export const sharedWorkerStrategy: RuntimeStrategy = {
       runtime: 'shared-worker',
       storage: initResult.storage,
       filename: initResult.filename,
-      docId: opts.docId,
+      docId: config.docId,
       local: false,
       dispose: cleanup,
     };

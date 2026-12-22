@@ -8,20 +8,13 @@ import { nodeIdToBytes16, replicaIdToBytes } from '@treecrdt/interface/ids';
 import type { MaterializationEvent, MaterializationOutcome } from '@treecrdt/interface/engine';
 import { createTreecrdtSqliteAdapter } from '@treecrdt/interface/sqlite';
 import * as Comlink from 'comlink';
-import type { OpfsVfsKind } from './opfs.js';
 import { clearOpfsStorage } from './opfs.js';
 import type { OpenTreecrdtDbOptions, OpenTreecrdtDbResult } from './open-core.js';
 import type { Database, StorageMode } from './types.js';
 
 export type SessionOpenFn = (opts: OpenTreecrdtDbOptions) => Promise<OpenTreecrdtDbResult>;
 
-export type BackendInitConfig = {
-  baseUrl?: string;
-  filename?: string;
-  storage: StorageMode;
-  docId: string;
-  opfsVfs?: OpfsVfsKind;
-};
+export type BackendInitConfig = OpenTreecrdtDbOptions;
 
 export type BackendInitResult = {
   storage: StorageMode;
@@ -139,13 +132,7 @@ const createTreecrdtSession = (openDb: SessionOpenFn): TreecrdtSessionOwner => {
   const open = (config: BackendInitConfig): Promise<BackendInitResult> =>
     run(async () => {
       await closeDbUnlocked();
-      const opened = await openDb({
-        baseUrl: config.baseUrl,
-        filename: config.filename,
-        storage: config.storage,
-        docId: config.docId,
-        opfsVfs: config.opfsVfs,
-      });
+      const opened = await openDb(config);
       db = opened.db;
       // CRDT SQL mapping lives on the session; open only returns a Database (SqliteRunner).
       api = createTreecrdtSqliteAdapter(opened.db, {
