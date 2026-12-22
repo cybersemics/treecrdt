@@ -1,5 +1,14 @@
 # @treecrdt/sync-sqlite
 
+## 0.2.3
+
+### Patch Changes
+
+- Updated dependencies [22ff1ed]
+  - @treecrdt/interface@0.8.1
+  - @treecrdt/sync-protocol@0.2.6
+  - @treecrdt/auth@0.2.6
+
 ## 0.2.2
 
 ### Patch Changes

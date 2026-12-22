@@ -1,5 +1,11 @@
 # @treecrdt/interface
 
+## 0.8.1
+
+### Patch Changes
+
+- 22ff1ed: SQLite clients now report each committed chunk of `ops.appendMany` with its original write ID. If a chunk fails, the call rejects with the original error without retrying or sending the remaining chunks.
+
 ## 0.8.0
 
 ### Minor Changes
