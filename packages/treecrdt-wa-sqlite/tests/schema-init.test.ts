@@ -90,13 +90,15 @@ test('invalid projection rolls back setup and releases the handle for a retry', 
       async () => loaded,
     );
 
-  await expect(connect('UPDATE tree_nodes SET title = ?1')).rejects.toThrow(
-    'two projection parameters',
-  );
+  for (const parameter of ['?1', '?2']) {
+    await expect(connect(`UPDATE tree_nodes SET title = ${parameter}`)).rejects.toThrow(
+      'two projection parameters',
+    );
+  }
   await expect(connect(payloadSchema.projectionSql + '; SELECT 1')).rejects.toThrow(
     'one projection statement',
   );
-  expect(close).toHaveBeenCalledTimes(2);
+  expect(close).toHaveBeenCalledTimes(3);
   const { db } = await connect(payloadSchema.projectionSql, 'corrected');
   await db.close?.();
 });

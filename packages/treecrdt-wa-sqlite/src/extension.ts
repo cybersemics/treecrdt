@@ -80,8 +80,12 @@ async function initializePayloadSchema(
   for await (const stmt of sqlite3.statements(handle, projectionSql)) {
     count++;
     if (count > 1) throw new Error('Expected one projection statement');
-    if (sqlite3.bind_parameter_count(stmt) !== 2) {
-      throw new Error('Expected two projection parameters');
+    if (
+      sqlite3.bind_parameter_count(stmt) !== 2 ||
+      sqlite3.bind_parameter_name(stmt, 1) !== '?1' ||
+      sqlite3.bind_parameter_name(stmt, 2) !== '?2'
+    ) {
+      throw new Error('Expected two projection parameters (?1 and ?2)');
     }
   }
   if (!count) throw new Error('Expected one projection statement');
