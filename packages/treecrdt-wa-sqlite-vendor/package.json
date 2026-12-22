@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "build:treecrdt-sqlite-ext": "cd ../.. && cargo build -p treecrdt-sqlite-ext --target wasm32-unknown-emscripten --release --no-default-features --features static-link",
-    "build:wa-sqlite": "make -C wa-sqlite dist VPATH=.. CFILES_EXTRA=\"treecrdt-ext.c ../../../target/wasm32-unknown-emscripten/release/libtreecrdt_sqlite_ext.a\" && mkdir -p dist && cp wa-sqlite/dist/*.mjs wa-sqlite/dist/*.wasm dist/",
+    "build:wa-sqlite": "make -C wa-sqlite dist VPATH=.. EXTENSION_FUNCTIONS_URL=https://raw.githubusercontent.com/livestorejs/livestore/c5fcf63ff21ff8f731ccb910ee030c37df61ba21/packages/@livestore/wa-sqlite/src/extension-functions.c CFILES_EXTRA=\"treecrdt-ext.c ../../../target/wasm32-unknown-emscripten/release/libtreecrdt_sqlite_ext.a\" && mkdir -p dist && cp wa-sqlite/dist/*.mjs wa-sqlite/dist/*.wasm dist/",
     "build": "pnpm run build:treecrdt-sqlite-ext && pnpm run build:wa-sqlite",
     "clean": "make -C wa-sqlite clean && rm -rf dist",
     "clean:tmp": "make -C wa-sqlite clean-tmp",

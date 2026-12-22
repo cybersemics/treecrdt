@@ -12,6 +12,10 @@ via Makefile overrides (no TreeCRDT paths hardcoded inside `wa-sqlite`).
 locates the wrapper. Both inputs participate in dependency tracking. The build
 copies upstream's `wa-sqlite/dist/` outputs into this package's `dist/` directory.
 
+SQLite's contrib download can serve a browser verification page to CI. The build
+fetches `extension-functions.c` from a pinned LiveStore commit and verifies it
+against wa-sqlite's upstream SHA3-256 checksum.
+
 - `pnpm --filter @treecrdt/wa-sqlite-vendor build` builds `dist/` (incremental).
 - `pnpm --filter @treecrdt/wa-sqlite-vendor rebuild` does a clean rebuild.
 
