@@ -20,9 +20,9 @@ pub(super) struct SqlitePayloadStore {
 impl SqlitePayloadStore {
     pub(super) fn prepare(ctx: *mut sqlite3_context) -> treecrdt_core::Result<Self> {
         let db = sqlite_context_db_handle(ctx);
-        // register_functions owns the projection for the lifetime of this callback.
-        let session = unsafe { &*sqlite_user_data(ctx).cast::<PayloadProjection>() };
-        let projection = if let Some(sql) = session.get() {
+        // The SQLite function registration owns a reference for the lifetime of this callback.
+        let config = unsafe { &*sqlite_user_data(ctx).cast::<ConnectionConfig>() };
+        let projection = if let Some(sql) = config.projection_sql.get() {
             Some(LazyStatement::new(db, sql.clone()))
         } else {
             // A low-level connection can open a configured database without its application.

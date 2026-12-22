@@ -132,11 +132,14 @@ pub unsafe extern "C" fn sqlite3_treecrdt_register(
     register_functions(db)
 }
 
-type PayloadProjection = OnceLock<CString>;
+#[derive(Default)]
+struct ConnectionConfig {
+    projection_sql: OnceLock<CString>,
+}
 
-unsafe extern "C" fn drop_projection(ptr: *mut c_void) {
+unsafe extern "C" fn drop_connection_config(ptr: *mut c_void) {
     // SQLite releases each registration's reference on failure, replacement, or close.
-    unsafe { drop(Arc::from_raw(ptr.cast::<PayloadProjection>())) };
+    unsafe { drop(Arc::from_raw(ptr.cast::<ConnectionConfig>())) };
 }
 
 unsafe extern "C" fn treecrdt_set_payload_projection(
@@ -150,8 +153,8 @@ unsafe extern "C" fn treecrdt_set_payload_projection(
         sqlite_result_error(ctx, c"invalid payload projection".as_ptr());
         return;
     };
-    let projection = unsafe { &*sqlite_user_data(ctx).cast::<PayloadProjection>() };
-    if projection.set(sql).is_err() {
+    let config = unsafe { &*sqlite_user_data(ctx).cast::<ConnectionConfig>() };
+    if config.projection_sql.set(sql).is_err() {
         sqlite_result_error(ctx, c"payload projection already bound".as_ptr());
         return;
     }
@@ -160,19 +163,19 @@ unsafe extern "C" fn treecrdt_set_payload_projection(
 
 fn register_functions(db: *mut sqlite3) -> c_int {
     type Scalar = unsafe extern "C" fn(*mut sqlite3_context, c_int, *mut *mut sqlite3_value);
-    // Each connection has one immutable projection shared by its SQLite callbacks.
-    let projection = Arc::new(PayloadProjection::new());
+    // Each connection shares one configuration across its SQLite callbacks.
+    let config = Arc::new(ConnectionConfig::default());
     let register = |name: &CStr, arity, function: Scalar, flags| {
         sqlite_create_function_v2(
             db,
             name.as_ptr(),
             arity,
             SQLITE_UTF8 as c_int | flags,
-            Arc::into_raw(Arc::clone(&projection)).cast_mut().cast(),
+            Arc::into_raw(Arc::clone(&config)).cast_mut().cast(),
             Some(function),
             None,
             None,
-            Some(drop_projection),
+            Some(drop_connection_config),
         )
     };
 

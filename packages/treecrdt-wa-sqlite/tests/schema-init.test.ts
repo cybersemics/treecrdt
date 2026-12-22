@@ -144,24 +144,38 @@ test('failed schema initialization rolls back changes and closes the handle', as
   }
 });
 
-test('a document ID mismatch closes the database without replacing its data', async () => {
+test('a document ID mismatch after projection binding closes the handle and permits a retry', async () => {
   const loaded = await loadWaSqliteNode();
   const { sqlite3 } = loaded;
   const open = sqlite3.open_v2.bind(sqlite3);
   const close = vi.spyOn(sqlite3, 'close');
   vi.spyOn(sqlite3, 'open_v2').mockImplementation(() => open('/doc-id.db'));
-  const openDocument = (docId: string) =>
-    openTreecrdtDbWithLoader({ storage: 'memory', docId }, async () => loaded);
+  const openDocument = (docId: string, schema?: PayloadSchema) =>
+    openTreecrdtDbWithLoader(
+      { storage: 'memory', docId, payloadSchema: schema },
+      async () => loaded,
+    );
   const original = await openDocument('original');
   await original.db.close?.();
   close.mockClear();
 
-  await expect(openDocument('different')).rejects.toThrow(/doc_id already set/);
+  await expect(
+    openDocument('different', {
+      ...payloadSchema,
+      projectionSql: 'UPDATE tree_nodes SET title = upper(?2) WHERE node = ?1',
+    }),
+  ).rejects.toThrow(/doc_id already set/);
   expect(close).toHaveBeenCalledTimes(1);
 
-  const reopened = await openDocument('original');
+  const reopened = await openDocument('original', payloadSchema);
   try {
     expect(await reopened.db.getText('SELECT treecrdt_doc_id()')).toBe('original');
+    await reopened.db.run(
+      "SELECT treecrdt_local_payload(X'01', zeroblob(16), CAST('Pear' AS BLOB))",
+    );
+    expect(
+      await reopened.db.getText('SELECT title FROM tree_nodes WHERE node = zeroblob(16)'),
+    ).toBe('Pear');
   } finally {
     await reopened.db.close?.();
   }
