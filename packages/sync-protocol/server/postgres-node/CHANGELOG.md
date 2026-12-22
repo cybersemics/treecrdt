@@ -1,5 +1,15 @@
 # @treecrdt/sync-server-postgres-node
 
+## 0.1.10
+
+### Patch Changes
+
+- Updated dependencies [22ff1ed]
+  - @treecrdt/interface@0.8.1
+  - @treecrdt/sync-postgres@0.1.9
+  - @treecrdt/sync-protocol@0.2.6
+  - @treecrdt/sync-server-core@0.1.10
+
 ## 0.1.9
 
 ### Patch Changes
