@@ -50,12 +50,16 @@ function placementToArgs(placement: TreecrdtSqlitePlacement): {
  */
 export async function createTreecrdtPostgresClient(
   url: string,
-  opts: { docId?: string } = {},
+  opts: {
+    docId?: string;
+    /** The host has already initialized the shared schema. */
+    schemaReady?: boolean;
+  } = {},
 ): Promise<TreecrdtEngine> {
   ensureNonEmptyString('url', url);
   const native = loadNative();
   const factory = new native.PgFactory(url);
-  await factory.ensureSchema();
+  if (!opts.schemaReady) await factory.ensureSchema();
 
   const docId = opts.docId ?? 'treecrdt';
   ensureNonEmptyString('docId', docId);

@@ -18,6 +18,7 @@ pnpm test
 - `@treecrdt/sync-protocol`: transport-agnostic sync protocol runtime.
 - `@treecrdt/discovery`: bootstrap contract for resolving docs to sync attachments.
 - `@treecrdt/sync-server-postgres-node`: Postgres-backed WebSocket sync server.
+- [`@treecrdt/mcp`](packages/treecrdt-mcp/README.md) provides an opt-in HTTP endpoint on the sync server for reading and editing a document.
 
 See the package READMEs for package-specific setup and API details.
 
