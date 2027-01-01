@@ -44,7 +44,7 @@ export async function registerFunctions(sqlite3: any, module: any, handle: numbe
           result === null ||
           result instanceof Uint8Array ||
           (typeof result === 'string' && !result.includes('\0')) ||
-          (typeof result === 'number' && Number.isFinite(result)) ||
+          Number.isFinite(result) ||
           (typeof result === 'bigint' && BigInt.asIntN(64, result) === result)
         ) {
           sqlite3.result(context, result);

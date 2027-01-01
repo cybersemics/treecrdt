@@ -142,9 +142,9 @@ export function notes_title(value) {
 }
 ```
 
-The projection can now call `notes_title(json_extract(CAST(?2 AS TEXT), '$.title'))`. Export only synchronous, fixed-arity functions with app-specific names. SQLite uses each export name and its `length`, so avoid default and rest parameters. Avoid the name `then` because it interferes with dynamic imports.
+The projection can now call `notes_title(json_extract(CAST(?2 AS TEXT), '$.title'))`. Export only synchronous, fixed-arity functions with app-specific names. SQLite treats function names as case-insensitive, so choose names that differ by more than case. TreeCRDT uses each function’s `length` as its arity, so avoid default and rest parameters. Avoid the name `then` because it interferes with dynamic imports.
 
-Functions accept and return strings, finite numbers, signed 64-bit bigints, `Uint8Array` blobs or null. Output strings cannot contain NUL. Throwing rolls back the projected write. Functions are unavailable in stored triggers and views. Version the module URL and rebuild affected rows explicitly if the function’s result changes.
+Functions accept and return strings, numbers, signed 64-bit bigints, `Uint8Array` blobs or null. Returned numbers must be finite and returned strings cannot contain NUL. Throwing rolls back the projected write. Functions are unavailable in stored triggers and views. Version the module URL and rebuild affected rows explicitly if the function’s result changes.
 
 ### Keeping derived data in step
 
