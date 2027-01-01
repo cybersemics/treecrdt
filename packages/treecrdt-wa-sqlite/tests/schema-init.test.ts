@@ -11,7 +11,13 @@ const payloadSchema = {
   projectionSql: 'UPDATE tree_nodes SET title = CAST(?2 AS TEXT) WHERE node = ?1',
 };
 
-test('reopening requires the installed schema and binds it before pending replay', async () => {
+const functionsSchema = {
+  ...payloadSchema,
+  functionsModule: new URL('../e2e/public/sqlite-functions.mjs', import.meta.url).href,
+  projectionSql: 'UPDATE tree_nodes SET title = app_title(CAST(?2 AS TEXT)) WHERE node = ?1',
+};
+
+test('reopening binds the installed schema and its functions before pending replay', async () => {
   const loaded = await loadWaSqliteNode();
   const open = loaded.sqlite3.open_v2.bind(loaded.sqlite3);
   vi.spyOn(loaded.sqlite3, 'open_v2').mockImplementation(() => open('/projection.db'));
@@ -20,7 +26,7 @@ test('reopening requires the installed schema and binds it before pending replay
       openTreecrdtDbWithLoader(opts, async () => loaded),
     );
 
-  const original = await connect(payloadSchema);
+  const original = await connect(functionsSchema);
   try {
     await original.local.payload(
       new Uint8Array(32).fill(1),
@@ -40,11 +46,22 @@ test('reopening requires the installed schema and binds it before pending replay
     'Database uses payload schema notes',
   );
 
-  const client = await connect(payloadSchema);
+  const client = await connect(functionsSchema);
   try {
     const title = () =>
       client.runner.getText('SELECT title FROM tree_nodes WHERE node = zeroblob(16)');
-    expect(await title()).toBe('Pear');
+    expect(await title()).toBe('PEAR');
+
+    await expect(
+      client.local.payload(
+        new Uint8Array(32).fill(1),
+        client.tree.root.id,
+        new TextEncoder().encode('reject'),
+      ),
+    ).rejects.toThrow();
+    expect(await client.ops.all()).toHaveLength(1);
+    expect(await title()).toBe('PEAR');
+
     await client.ops.append({
       meta: { id: { replica: new Uint8Array(32).fill(2), counter: 1 }, lamport: 2 },
       kind: {
@@ -53,7 +70,23 @@ test('reopening requires the installed schema and binds it before pending replay
         payload: new TextEncoder().encode('Apple'),
       },
     });
-    expect(await title()).toBe('Apple');
+    expect(await title()).toBe('APPLE');
+  } finally {
+    await client.close();
+  }
+});
+
+test('scalar functions preserve SQLite values and reject text results containing NUL', async () => {
+  const client = await createTreecrdtClient({ docId: 'functions', payloadSchema: functionsSchema });
+  try {
+    expect(
+      await client.runner.getText(`
+        SELECT json_array(app_echo(NULL), app_echo(1.5), app_echo(9223372036854775807),
+          quote(app_echo(X'00FF')), quote(app_echo(X'')), app_echo('🍎'))`),
+    ).toBe(`[null,1.5,9223372036854775807,"X'00FF'","X''","🍎"]`);
+    await expect(client.runner.getText("SELECT app_echo('a' || char(0) || 'b')")).rejects.toThrow(
+      'Invalid result',
+    );
   } finally {
     await client.close();
   }

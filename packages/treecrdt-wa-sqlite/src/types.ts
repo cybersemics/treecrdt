@@ -27,6 +27,8 @@ export type RuntimeMode = 'direct' | 'dedicated-worker' | 'shared-worker';
 export type PayloadSchema = {
   id: string;
   setupSql: string;
+  /** Absolute URL of a trusted ES module exporting synchronous SQLite scalar functions by name. */
+  functionsModule?: string;
   /** A single UPDATE binding ?1 to the node bytes and ?2 to the winning payload or NULL. */
   projectionSql: string;
 };

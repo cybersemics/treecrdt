@@ -125,11 +125,26 @@ const client = await createTreecrdtClient({
 });
 ```
 
-TreeCRDT runs setup once and persists the schema ID. The projection SQL stays in the Rust session for the lifetime of the connection. Each open must supply the matching schema ID and the projection before pending operations can replay. Tabs sharing a worker must supply identical schema IDs and SQL.
+TreeCRDT runs setup once and persists the schema ID. The projection SQL stays in the Rust session for the lifetime of the connection. Each open must supply the matching schema ID and the projection before pending operations can replay. Tabs sharing a worker must supply identical schema IDs, SQL and function module URLs.
 
 The first parameter is the 16-byte node ID. The second is the winning payload bytes or SQL NULL for a clear. Projection, raw payload, and operation-log changes share the materialization transaction. The raw bytes remain available through the tree API.
 
 Projected values can include nodes hidden by a deleted ancestor. For live occurrences, check that each match has a path to the root through non-tombstoned nodes. To include any pending replay before a direct SQL read, first await `client.runner.run('SELECT treecrdt_ensure_materialized()')`.
+
+### Application functions in projections
+
+Set `payloadSchema.functionsModule` to the absolute URL of a trusted ES module, for example `new URL('notes-v1.mjs', document.baseURI).href`. Use a same-origin HTTP(S) URL in browsers or a local `file:` URL in Node. The runtime owning the connection loads the module before setup and replay. Never load code from synced data.
+
+```js
+// notes-v1.mjs
+export function notes_title(value) {
+  return value === null ? null : value.toUpperCase();
+}
+```
+
+The projection can now call `notes_title(json_extract(CAST(?2 AS TEXT), '$.title'))`. Export only synchronous, fixed-arity functions with app-specific names. SQLite uses each export name and its `length`, so avoid default and rest parameters. Avoid the name `then` because it interferes with dynamic imports.
+
+Functions accept and return strings, finite numbers, signed 64-bit bigints, `Uint8Array` blobs or null. Output strings cannot contain NUL. Throwing rolls back the projected write. Functions are unavailable in stored triggers and views. Version the module URL and rebuild affected rows explicitly if the function’s result changes.
 
 ### Keeping derived data in step
 
