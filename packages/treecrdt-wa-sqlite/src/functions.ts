@@ -49,6 +49,7 @@ export async function registerFunctions(sqlite3: any, module: any, handle: numbe
         ) {
           sqlite3.result(context, result);
         } else {
+          if (result instanceof Promise) void result.catch(() => undefined);
           resultError(context, `Invalid result from ${name}`, -1);
         }
       } catch {

@@ -76,17 +76,17 @@ test('reopening binds the installed schema and its functions before pending repl
   }
 });
 
-test('scalar functions preserve SQLite values and reject text results containing NUL', async () => {
+test('scalar functions preserve SQLite values and reject unsupported results', async () => {
   const client = await createTreecrdtClient({ docId: 'functions', payloadSchema: functionsSchema });
   try {
     expect(
       await client.runner.getText(`
-        SELECT json_array(app_echo(NULL), app_echo(1.5), app_echo(9223372036854775807),
-          quote(app_echo(X'00FF')), quote(app_echo(X'')), app_echo('🍎'))`),
-    ).toBe(`[null,1.5,9223372036854775807,"X'00FF'","X''","🍎"]`);
-    await expect(client.runner.getText("SELECT app_echo('a' || char(0) || 'b')")).rejects.toThrow(
-      'Invalid result',
-    );
+        WITH samples(v) AS (VALUES (NULL), (1.5), (9223372036854775807), (X'00FF'), (X''), ('🍎'))
+        SELECT count(*) FROM samples WHERE app_echo(v) IS NOT v`),
+    ).toBe('0');
+    for (const sql of ["SELECT app_echo('a' || char(0) || 'b')", 'SELECT app_rejected_promise()']) {
+      await expect(client.runner.getText(sql)).rejects.toThrow('Invalid result');
+    }
   } finally {
     await client.close();
   }

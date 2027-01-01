@@ -6,3 +6,7 @@ export function app_title(title) {
 export function app_echo(value) {
   return value;
 }
+
+export function app_rejected_promise() {
+  return Promise.reject(new Error('Unexpected async result'));
+}
