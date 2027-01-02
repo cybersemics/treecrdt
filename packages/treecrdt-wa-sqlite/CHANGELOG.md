@@ -1,5 +1,11 @@
 # @treecrdt/wa-sqlite
 
+## 1.7.0
+
+### Minor Changes
+
+- 2897a8e: Allow payload projections to use synchronous SQLite scalar functions from a trusted application module in both direct and worker runtimes.
+
 ## 1.6.0
 
 ### Minor Changes
