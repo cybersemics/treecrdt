@@ -95,6 +95,7 @@ const createSharedWorkerHost = () => {
       if (
         installed?.id !== incoming?.id ||
         installed?.setupSql !== incoming?.setupSql ||
+        installed?.functionsModule !== incoming?.functionsModule ||
         installed?.projectionSql !== incoming?.projectionSql
       ) {
         throw new Error('shared worker already initialized with a different payload schema');
